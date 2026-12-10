@@ -60,7 +60,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Serve { library, port, ui } => {
             let library = library_or_settings(library, &settings)?;
             let port = port.or(settings.port).unwrap_or(DEFAULT_PORT);
-            let state = Arc::new(AppState::new(library.clone(), &settings.kicad)?);
+            let state = Arc::new(AppState::new(library.clone(), &settings.kicad, port)?);
             if settings.library.as_ref() != Some(&library) {
                 settings.library = Some(library);
                 settings.save().ok();

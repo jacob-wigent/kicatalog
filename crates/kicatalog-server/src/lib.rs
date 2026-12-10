@@ -29,10 +29,12 @@ pub struct AppState {
     pub stock_catalog: RwLock<HashMap<Kind, Arc<Vec<StockItem>>>>,
     /// Serialises operations: one file change + commit at a time.
     pub op_lock: tokio::sync::Mutex<()>,
+    /// Port the server listens on (written into the .kicad_httplib file).
+    pub port: u16,
 }
 
 impl AppState {
-    pub fn new(library: PathBuf, overrides: &KicadOverrides) -> kicatalog_core::Result<AppState> {
+    pub fn new(library: PathBuf, overrides: &KicadOverrides, port: u16) -> kicatalog_core::Result<AppState> {
         let repo = LibraryRepo::open(library)?;
         let install = KicadInstall::detect(overrides);
         let stock = Stock::from_install(&install);
@@ -47,6 +49,7 @@ impl AppState {
             index: RwLock::new(Arc::new(index)),
             stock_catalog: RwLock::new(HashMap::new()),
             op_lock: tokio::sync::Mutex::new(()),
+            port,
         })
     }
 

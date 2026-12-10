@@ -8,12 +8,16 @@ pub mod fsutil;
 pub mod git;
 pub mod index;
 pub mod kicad;
+pub mod kicad_http;
 pub mod ops;
+pub mod parts;
 pub mod preview;
+pub mod registry;
 pub mod repo;
 pub mod stock;
 pub mod symbol;
 pub mod table;
+pub mod units;
 
 pub use error::{Error, Result};
 pub use index::Index;
@@ -27,6 +31,10 @@ pub const UID_PROPERTY: &str = "KiCatalog_UID";
 /// Path variable used in the repo's library tables and 3D model paths. KiCad must define it
 /// (Preferences > Configure Paths) as the library repo's root folder.
 pub const PATH_VAR: &str = "KICATALOG";
+
+/// Hidden field carried by every part placed from the KiCatalog HTTP library (the part's
+/// id). The schematic check uses it to tell managed parts from directly placed atomics.
+pub const PART_FIELD: &str = "KiCatalog_Part";
 
 /// Symbol vs footprint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

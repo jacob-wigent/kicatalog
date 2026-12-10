@@ -391,8 +391,105 @@ pub fn delete_item(cx: &Ctx, kind: Kind, lib: &str, name: &str) -> Result<OpOutc
             return Err(Error::Conflict(format!("{} derive(s) from {name}; delete them first", names.join(", "))));
         }
     }
+    let uid = match kind {
+        Kind::Symbol => cx.index.symbol(lib, name).and_then(|s| s.info.uid.clone()),
+        Kind::Footprint => cx.index.footprint(lib, name).and_then(|f| f.info.uid.clone()),
+    };
+    if let Some(uid) = uid {
+        let users = cx.index.parts_using(&uid);
+        if !users.is_empty() {
+            let mpns: Vec<&str> = users.iter().take(5).map(|p| p.part.mpn.as_str()).collect();
+            let more = if users.len() > 5 { format!(" and {} more", users.len() - 5) } else { String::new() };
+            return Err(Error::Conflict(format!(
+                "{} part(s) use {lib}:{name} ({}{more}); point them at another {} first",
+                users.len(),
+                mpns.join(", "),
+                kind.label()
+            )));
+        }
+    }
     std::fs::remove_file(&src).map_err(Error::io(&src))?;
     Ok(OpOutcome::new(format!("Delete {} {lib}:{name}", kind.label()), vec![src]))
+}
+
+// ---------------------------------------------------------------- parts
+
+/// Write the default registry files into the repo (only missing ones).
+pub fn init_registry(cx: &Ctx) -> Result<OpOutcome> {
+    let written = crate::registry::Registry::write_defaults(cx.repo.root())?;
+    let msg = if written.is_empty() {
+        "Registry files already present".into()
+    } else {
+        "Add the default parameter registry".into()
+    };
+    Ok(OpOutcome::new(msg, written))
+}
+
+/// Create or update a part from editor input. Refuses to save while there are errors.
+pub fn save_part(cx: &Ctx, input: &crate::parts::PartInput) -> Result<OpOutcome> {
+    use crate::index::Severity;
+    use crate::parts;
+    let reg = &cx.index.registry;
+    let existing = match input.id.as_deref().filter(|s| !s.is_empty()) {
+        Some(id) => Some(cx.index.part(id).ok_or_else(|| Error::NotFound(format!("part {id}")))?),
+        None => None,
+    };
+    let crate::index::PartEntry { part, issues, .. } = parts::evaluate(cx.index, input);
+    let errors: Vec<String> = issues
+        .iter()
+        .filter(|i| i.severity == Severity::Error)
+        .map(|i| format!("{}: {}", i.field, i.message))
+        .collect();
+    if !errors.is_empty() {
+        return Err(Error::Invalid(errors.join("; ")));
+    }
+    let root = cx.repo.root();
+    let new_path = parts::part_path(root, &part.part_type, &part.mpn);
+    let old_path = existing.map(|e| root.join(&e.path));
+    // Same file modulo case and separator style (index paths use '/', joins use '\' on Windows).
+    let norm = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    let same_file = |a: &std::path::Path, b: &std::path::Path| norm(a) == norm(b);
+    if new_path.exists() && !old_path.as_deref().is_some_and(|o| same_file(o, &new_path)) {
+        return Err(Error::Conflict(format!("{} already exists", cx.repo.rel(&new_path))));
+    }
+    let old_text = old_path.as_deref().map(fsutil::read).transpose()?;
+    let text = parts::to_toml(&part, old_text.as_deref(), &parts::hints(reg, cx.index, &part));
+    let mut touched = vec![new_path.clone()];
+    if let Some(old) = &old_path {
+        let slash = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
+        if slash(old) != slash(&new_path) {
+            // Rename first (handles case-only renames on case-insensitive file systems).
+            std::fs::create_dir_all(new_path.parent().expect("part path has a parent"))
+                .map_err(Error::io(&new_path))?;
+            std::fs::rename(old, &new_path).map_err(Error::io(old))?;
+            touched.push(old.clone());
+        }
+    }
+    fsutil::write_atomic(&new_path, &text)?;
+    let mut out = match existing {
+        None => OpOutcome::new(format!("Create part {}", part.mpn), touched),
+        Some(e) if e.part.mpn != part.mpn => {
+            let mut o = OpOutcome::new(format!("Rename part {} to {}", e.part.mpn, part.mpn), touched);
+            o.warnings.push(format!(
+                "KiCad links placed parts by name: schematics that use {} must be relinked (run the schematic check)",
+                e.part.mpn
+            ));
+            o
+        }
+        Some(_) => OpOutcome::new(format!("Update part {}", part.mpn), touched),
+    };
+    out.warnings.extend(issues.into_iter().filter(|i| i.severity == Severity::Warning).map(|i| i.message));
+    Ok(out)
+}
+
+pub fn delete_part(cx: &Ctx, id: &str) -> Result<OpOutcome> {
+    let p = cx.index.part(id).ok_or_else(|| Error::NotFound(format!("part {id}")))?;
+    let path = cx.repo.root().join(&p.path);
+    std::fs::remove_file(&path).map_err(Error::io(&path))?;
+    let mut out = OpOutcome::new(format!("Delete part {}", p.part.mpn), vec![path]);
+    out.warnings
+        .push("Placed copies in schematics keep their fields but can no longer be updated from the library".into());
+    Ok(out)
 }
 
 /// Give every item without an id (optionally only in one library) a fresh id.

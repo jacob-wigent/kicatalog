@@ -124,6 +124,49 @@ kicad_export visible on schematic: Reference, Value. Hidden fields: MPN, manufac
 
 More types (ICs, transistors, crystals, switches, relays) can be added.
 
+**As implemented (Milestone 2).**
+- **Registry files.** The draft above is implemented as written. It lives in the library
+  repo as `registry/parameters.toml`, `part-types.toml`, `kicad-export.toml`, and
+  `aliases.toml`. `kicatalog init` (or the "Create registry files" fix) seeds them from
+  `crates/kicatalog-core/registry-defaults/`. Two deviations:
+  - The diode parameter `type` is named `diode_type`, because parameter names are global
+    and `type` would clash with the part type.
+  - The resistor description template drops the literal `%`, because `{tolerance}`
+    already prints it.
+- **TOML, not YAML.** YAML turns a package code like `0603` into a number, which would
+  corrupt exactly the kind of data stored here. TOML has no such trap and has maintained
+  Rust crates (`toml`, `toml_edit`).
+- **Part files.** One file per part, `parts/<type>/<MPN>.toml`, containing:
+  - `id` (UUID), `type`, `mpn`, `manufacturer`, `datasheet`;
+  - `symbol` and `footprint`, each the `KiCatalog_UID` of the item, followed by a
+    `# Lib:Name` comment;
+  - optional `value`, `description`, and `keywords` overrides;
+  - `[params]`, holding numbers in base units with a display comment
+    (`resistance = 10000.0 # 10kΩ`).
+
+  Files are written with `toml_edit`, so user comments and key order survive edits. The
+  comments are hints, rewritten on each save.
+- **Units.** Input accepts `10k`, `4k7`, `4R7`, `100n`, `100nF`, `2.2u`/`µ`, `1e-7`, and
+  `1%`. Numbers are parsed via the decimal string, so `100n` is stored as exactly `1e-7`.
+  Generated KiCad text uses ASCII `u` for micro, which KiCad's SPICE simulator also reads.
+  The editor is pre-filled with a full-precision string, so saving never rounds a value.
+- **Templates.** `{param}` prints the value with its unit and `{param:bare}` without it.
+  Empty placeholders vanish, together with any literal glued to them (`{positions}P`).
+- **Keywords.** Generated keywords include the manufacturer, MPN, package, and every value
+  with and without its unit, because KiCad's chooser does not search custom fields.
+- **Checks.** Each part is checked for:
+  - required parameters (respecting `only_if`) and enum values;
+  - values stored as text (with the correct number suggested);
+  - unknown parameters (with an alias or near-miss suggestion);
+  - a missing or broken symbol or footprint link;
+  - symbol pins without a matching footprint pad;
+  - a duplicate MPN or id;
+  - a file whose name or folder doesn't match its MPN or type.
+
+  Errors block saving and keep the part out of KiCad.
+- **Atomic usage.** Symbols and footprints carry `used_by` counts; 0 means orphan. Deleting
+  an atomic that a part uses is refused.
+
 ### KiCad integration
 
 **HTTP library server (decision, verified in M0).** The app serves the KiCad HTTP library
@@ -238,8 +281,8 @@ plain SVG and standard web features.
 crates/kicad-sexpr        lossless S-expression reader/writer (no KiCad semantics)
 crates/kicatalog-core     repo layout, indexer, health checks, file operations, stock
                           import, kicad-cli previews, git; synchronous and headless
-crates/kicatalog-server   axum API on 127.0.0.1 (GUI endpoints; the KiCad HTTP library
-                          joins it in Milestone 2); settings file in the platform config dir
+crates/kicatalog-server   axum API on 127.0.0.1: GUI endpoints under /api, KiCad HTTP
+                          library under /kicad/v1; settings file in the platform config dir
 crates/kicatalog-cli      `kicatalog` binary: serve | init | check | kicad
 ui/                       Svelte 5 + Vite; talks only to /api
 ```
@@ -457,7 +500,16 @@ at RC1) on Windows 11. The spike scripts were throwaway and are not kept. Findin
    - A file watcher; today a manual Rescan, or the next operation, picks up KiCad edits.
    - Detecting a library file that is open in KiCad.
    - The Tauri desktop shell and tray.
-2. Parameter registry, part editor, and HTTP server backed by real data.
+2. Parameter registry, part editor, and HTTP server backed by real data. Implemented
+   2026-12-10:
+   - KiCad endpoints are under `/kicad/v1/`.
+   - The `.kicad_httplib` file is served at `/api/kicad/httplib`. Its root URL is
+     `http://127.0.0.1:<port>/kicad`, with a 30 s poll.
+   - Every part record carries a hidden `KiCatalog_Part` field holding the part id, for
+     the placement lint.
+   - Not yet checked against a running KiCad: the records follow everything observed in
+     Milestone 0, but the first real use should confirm that the chooser and field
+     display look right.
 3. Library table management (the hidden `KiCatalog` Table entry plus the repo tables),
    placement lint, and handling of part renames in schematics.
 4. Optional distributor lookups.

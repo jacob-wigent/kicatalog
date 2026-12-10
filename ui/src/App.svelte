@@ -3,6 +3,7 @@
   import { api, type FootprintEntry, type Index, type Kind, type LibraryEntry, type OpResult, type Problem, type Status, type SymbolEntry } from './lib/api';
   import Dialog, { type DialogSpec } from './lib/Dialog.svelte';
   import ImportDialog from './lib/ImportDialog.svelte';
+  import PartsView from './lib/PartsView.svelte';
   import Preview from './lib/Preview.svelte';
 
   type Item = SymbolEntry | FootprintEntry;
@@ -10,7 +11,20 @@
   type Toast = { id: number; text: string; tone: 'ok' | 'warn' | 'error' };
 
   let status = $state<Status | null>(null);
-  let index: Index = $state({ libraries: [], symbols: [], footprints: [], problems: [] });
+  let index: Index = $state({
+    libraries: [],
+    symbols: [],
+    footprints: [],
+    parts: [],
+    registry: {
+      params: {},
+      common: { label: '', params: [], required: [], value: '', description: '', only_if: {} },
+      types: {},
+      using_defaults: false,
+      problems: [],
+    },
+    problems: [],
+  });
   let version = $state(0);
   let kind: Kind = $state('symbol');
   let query = $state('');
@@ -21,6 +35,8 @@
   let showProblems = $state(false);
   let toasts: Toast[] = $state([]);
   let loadError = $state('');
+  let mode = $state<'parts' | 'library'>('parts');
+  let partId = $state<string | null>(null);
 
   async function reload() {
     try {
@@ -31,10 +47,14 @@
       loadError = (e as Error).message;
     }
   }
-  // Deep links: #symbol/<lib>/<name> or #footprint/<lib> select that item.
+  // Deep links: #part/<id>, #symbol/<lib>/<name> or #footprint/<lib> select that item.
   function fromHash() {
     const [k, lib, name] = location.hash.slice(1).split('/').map(decodeURIComponent);
-    if ((k === 'symbol' || k === 'footprint') && lib) {
+    if (k === 'part' && lib) {
+      mode = 'parts';
+      partId = lib;
+    } else if ((k === 'symbol' || k === 'footprint') && lib) {
+      mode = 'library';
       kind = k;
       selection = { kind: k, lib, name: name || undefined };
       if (name) expanded.add(`${k}:${lib}`);
@@ -48,7 +68,14 @@
   });
   $effect(() => {
     const s = selection;
-    const h = s ? '#' + [s.kind, s.lib, s.name].filter(Boolean).map((p) => encodeURIComponent(p!)).join('/') : '';
+    const h =
+      mode === 'parts'
+        ? partId
+          ? `#part/${encodeURIComponent(partId)}`
+          : ''
+        : s
+          ? '#' + [s.kind, s.lib, s.name].filter(Boolean).map((p) => encodeURIComponent(p!)).join('/')
+          : '';
     if (h !== location.hash) history.replaceState(null, '', h || location.pathname);
   });
 
@@ -63,13 +90,24 @@
     for (const w of r.warnings) toast(w, 'warn');
   }
 
-  async function runOp(body: Record<string, unknown>, select?: Selection | null) {
+  async function runOp(body: Record<string, unknown>, select?: Selection | null): Promise<OpResult> {
     const r = await api.op(body);
     report(r);
     await reload();
     if (select !== undefined) selection = select;
     if (select?.name) expanded.add(`${select.kind}:${select.lib}`);
+    return r;
   }
+
+  function showPart(id: string) {
+    mode = 'parts';
+    partId = id;
+  }
+
+  let usersOfSelection = $derived.by(() => {
+    const uid = selItem?.uid;
+    return uid ? index.parts.filter((p) => p.symbol === uid || p.footprint === uid) : [];
+  });
 
   // ------------------------------------------------------------ tree
 
@@ -220,6 +258,7 @@
     if (p.fix === 'regenerate_uid') Object.assign(body, { kind: p.kind, lib: p.lib, name: p.name });
     if (p.fix === 'convert_to_symdir') Object.assign(body, { lib: p.lib });
     if (p.fix === 'copy_models') Object.assign(body, { lib: p.lib, name: p.name });
+    // init_registry and sync_tables need no arguments.
     try {
       await runOp(body);
     } catch (e) {
@@ -227,7 +266,7 @@
     }
   }
 
-  async function act(f: () => Promise<void>) {
+  async function act(f: () => Promise<unknown>) {
     try {
       await f();
     } catch (e) {
@@ -254,12 +293,17 @@
     sync_tables: 'Sync tables',
     convert_to_symdir: 'Convert',
     copy_models: 'Copy models',
+    init_registry: 'Create registry files',
   };
 </script>
 
 <div class="app">
   <header class="top">
     <strong>KiCatalog</strong>
+    <div class="modes">
+      <button class:active={mode === 'parts'} onclick={() => (mode = 'parts')}>Parts ({index.parts.length})</button>
+      <button class:active={mode === 'library'} onclick={() => (mode = 'library')}>Symbols &amp; footprints</button>
+    </div>
     <span class="muted path" title={status?.library}>{status?.library ?? ''}</span>
     <span class="spacer"></span>
     {#if status?.git.is_repo}
@@ -288,6 +332,9 @@
     <div class="banner">Cannot reach the KiCatalog backend: {loadError}</div>
   {/if}
 
+  {#if mode === 'parts'}
+    <PartsView {index} {version} runOp={(b) => runOp(b)} {toast} bind:selectedId={partId} />
+  {:else}
   <main class="panes">
     <aside class="tree">
       <div class="tabs">
@@ -397,7 +444,14 @@
               </tr>
             {/if}
             <tr><th>Id</th><td class="mono">{it.uid ?? 'none'}</td></tr>
-            <tr><th>Used by parts</th><td class="muted">— (parts arrive in Milestone 2)</td></tr>
+            <tr>
+              <th>Used by parts</th>
+              <td>
+                {#each usersOfSelection as up (up.id)}
+                  <button class="link inline" onclick={() => showPart(up.id)}>{up.mpn}</button>
+                {:else}<span class="warn">none (orphan)</span>{/each}
+              </td>
+            </tr>
             <tr><th>File</th><td class="mono wrap">{it.path}</td></tr>
           </tbody>
         </table>
@@ -442,6 +496,7 @@
       {/if}
     </aside>
   </main>
+  {/if}
 
   {#if showProblems}
     <section class="drawer">
@@ -462,9 +517,11 @@
             <span class="sev">{p.severity}</span>
             <button
               class="link"
-              disabled={!p.kind || !p.lib}
+              disabled={!p.part && (!p.kind || !p.lib)}
               onclick={() => {
-                if (p.kind && p.lib) {
+                if (p.part) showPart(p.part);
+                else if (p.kind && p.lib) {
+                  mode = 'library';
                   kind = p.kind;
                   selection = { kind: p.kind, lib: p.lib, name: p.name ?? undefined };
                   if (p.name) expanded.add(`${p.kind}:${p.lib}`);
@@ -522,6 +579,27 @@
     padding: 5px 10px;
     background: var(--panel);
     border-bottom: 1px solid var(--border);
+  }
+  .modes {
+    display: flex;
+  }
+  .modes button {
+    border-radius: 0;
+  }
+  .modes button:first-child {
+    border-radius: var(--radius) 0 0 var(--radius);
+  }
+  .modes button:last-child {
+    border-radius: 0 var(--radius) var(--radius) 0;
+    border-left: none;
+  }
+  .modes button.active {
+    background: var(--select);
+  }
+  .link.inline {
+    flex: none;
+    margin-right: 8px;
+    color: var(--accent);
   }
   .path {
     overflow: hidden;

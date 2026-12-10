@@ -25,9 +25,11 @@ export interface SymbolEntry {
   keywords: string;
   fp_filters: string[];
   pin_count: number;
+  pin_numbers: string[];
   unit_count: number;
   is_power: boolean;
   properties: [string, string][];
+  used_by: number;
 }
 
 export interface ModelStatus {
@@ -46,10 +48,12 @@ export interface FootprintEntry {
   tags: string;
   pad_count: number;
   pad_numbers: number;
+  pad_names: string[];
   attributes: string[];
   models: string[];
   properties: [string, string][];
   model_status: ModelStatus[];
+  used_by: number;
 }
 
 export interface Problem {
@@ -59,13 +63,109 @@ export interface Problem {
   kind: Kind | null;
   lib: string | null;
   name: string | null;
+  part: string | null;
   fix: string | null;
+}
+
+export interface ParamDef {
+  label: string;
+  type: 'number' | 'int' | 'text' | 'enum' | 'bool';
+  unit?: string;
+  values?: string[];
+  description?: string;
+  unit_symbol?: string | null;
+}
+
+export interface PartType {
+  label: string;
+  params: string[];
+  required: string[];
+  value: string;
+  description: string;
+  only_if: Record<string, Record<string, string>>;
+}
+
+export interface Registry {
+  params: Record<string, ParamDef>;
+  common: PartType;
+  types: Record<string, PartType>;
+  using_defaults: boolean;
+  problems: string[];
+}
+
+export type ParamValue = number | string | boolean;
+
+export interface PartIssue {
+  field: string;
+  severity: 'error' | 'warning' | 'info';
+  message: string;
+}
+
+export interface Generated {
+  value: string;
+  description: string;
+  keywords: string;
+  params: Record<string, string>;
+  inputs: Record<string, string>;
+}
+
+export interface PartEntry {
+  id: string;
+  type: string;
+  mpn: string;
+  manufacturer: string;
+  datasheet: string;
+  symbol: string | null;
+  footprint: string | null;
+  value: string | null;
+  description: string | null;
+  keywords: string;
+  params: Record<string, ParamValue>;
+  path: string;
+  symbol_ref: string | null;
+  footprint_ref: string | null;
+  generated: Generated;
+  issues: PartIssue[];
+}
+
+/** What the part editor edits and sends; parameter values are typed text. */
+export interface PartInput {
+  id?: string;
+  type: string;
+  mpn: string;
+  manufacturer: string;
+  datasheet: string;
+  symbol: string | null;
+  footprint: string | null;
+  value: string;
+  description: string;
+  keywords: string;
+  params: Record<string, string>;
+}
+
+export interface KicadRecord {
+  id: string;
+  name: string;
+  symbolIdStr: string;
+  description: string;
+  keywords: string;
+  fields: Record<string, { value: string; visible: string }>;
+}
+
+export interface PartPreview {
+  issues: PartIssue[];
+  generated: Generated;
+  symbol_ref: string | null;
+  footprint_ref: string | null;
+  record: KicadRecord | null;
 }
 
 export interface Index {
   libraries: LibraryEntry[];
   symbols: SymbolEntry[];
   footprints: FootprintEntry[];
+  parts: PartEntry[];
+  registry: Registry;
   problems: Problem[];
 }
 
@@ -121,6 +221,8 @@ export const api = {
     request<{ total: number; items: StockItem[] }>('GET', `/api/stock/${kind}?q=${enc(q)}&limit=500`),
   stockItem: (kind: Kind, lib: string, name: string) =>
     request<{ lib: string; info: Record<string, unknown> }>('GET', `/api/stock/${kind}/${enc(lib)}/${enc(name)}`),
+  partPreview: (input: PartInput) => request<PartPreview>('POST', '/api/parts/preview', input),
+  httplibUrl: '/api/kicad/httplib',
   previewUrl: (source: 'repo' | 'stock', kind: Kind, lib: string, name: string, unit = 1, bust = 0) =>
     `/api/preview/${source}/${kind}/${enc(lib)}/${enc(name)}?unit=${unit}&v=${bust}`,
 };

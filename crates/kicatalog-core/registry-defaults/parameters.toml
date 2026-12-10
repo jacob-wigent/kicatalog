@@ -1,0 +1,139 @@
+# Canonical part parameters: one name per concept.
+#
+# type:   number | int | text | enum | bool
+# unit:   for numbers; values are stored in base units (10k is stored as 10000 ohm).
+#         Known units: ohm, F, H, A, V, W, Hz, m, %, ppm/C, C
+# values: allowed values for enums
+#
+# Part types (part-types.toml) choose which of these apply to them.
+
+[package]
+label = "Package"
+type = "text"
+description = "Package or case code, e.g. 0603, SOT-23, SOIC-8"
+
+[mounting]
+label = "Mounting"
+type = "enum"
+values = ["smd", "tht"]
+
+[temp_range]
+label = "Temperature range"
+type = "text"
+description = "Operating temperature range, e.g. -55..125 °C"
+
+[resistance]
+label = "Resistance"
+type = "number"
+unit = "ohm"
+
+[tolerance]
+label = "Tolerance"
+type = "number"
+unit = "%"
+
+[power]
+label = "Power"
+type = "number"
+unit = "W"
+
+[tempco]
+label = "Temperature coefficient"
+type = "number"
+unit = "ppm/C"
+
+[technology]
+label = "Technology"
+type = "enum"
+values = ["thick film", "thin film", "metal film", "wirewound"]
+
+[capacitance]
+label = "Capacitance"
+type = "number"
+unit = "F"
+
+[voltage_rating]
+label = "Voltage rating"
+type = "number"
+unit = "V"
+
+[dielectric]
+label = "Dielectric"
+type = "enum"
+values = ["C0G", "X7R", "X5R", "Y5V", "electrolytic", "tantalum", "film"]
+
+[inductance]
+label = "Inductance"
+type = "number"
+unit = "H"
+
+[current_rating]
+label = "Current rating"
+type = "number"
+unit = "A"
+
+[saturation_current]
+label = "Saturation current"
+type = "number"
+unit = "A"
+
+[dcr]
+label = "DC resistance"
+type = "number"
+unit = "ohm"
+
+[shielded]
+label = "Shielded"
+type = "bool"
+
+# Called "type" in the original draft; renamed because parameter names are global and a
+# bare "type" would clash with the part type and with future types (e.g. transistors).
+[diode_type]
+label = "Diode type"
+type = "enum"
+values = ["signal", "schottky", "zener", "tvs", "led", "rectifier"]
+
+[reverse_voltage]
+label = "Reverse voltage"
+type = "number"
+unit = "V"
+
+[forward_current]
+label = "Forward current"
+type = "number"
+unit = "A"
+
+[forward_voltage]
+label = "Forward voltage"
+type = "number"
+unit = "V"
+
+[zener_voltage]
+label = "Zener voltage"
+type = "number"
+unit = "V"
+
+[series]
+label = "Series"
+type = "text"
+
+[pitch]
+label = "Pitch"
+type = "number"
+unit = "m"
+
+[positions]
+label = "Positions"
+type = "int"
+
+[rows]
+label = "Rows"
+type = "int"
+
+[orientation]
+label = "Orientation"
+type = "text"
+
+[gender]
+label = "Gender"
+type = "text"

@@ -1,0 +1,56 @@
+# Part types: which parameters apply, which are required, and the generated text.
+#
+# Every type also gets the parameters of [common]. MPN, manufacturer and datasheet are
+# part fields of their own and always present (MPN and manufacturer are required).
+#
+# label:       category name shown in KiCad's symbol chooser
+# value:       template for KiCad's Value field
+# description: template for the one-line description (also KiCad's Description field)
+# only_if:     a parameter that only applies when another one has a given value
+#
+# Templates: {param} is the formatted value with its unit ("10kΩ"), {param:bare} omits
+# the unit ("10k"); {mpn} and {manufacturer} are also available. Empty placeholders and
+# the spaces around them disappear.
+
+[common]
+params = ["package", "mounting", "temp_range"]
+required = ["package", "mounting"]
+
+[resistor]
+label = "Resistors"
+params = ["resistance", "tolerance", "power", "tempco", "technology"]
+required = ["resistance", "tolerance", "power"]
+value = "{resistance:bare}"
+# Draft: "RES {resistance} {tolerance}% {power} {package}"; tolerance already prints its %.
+description = "RES {resistance} {tolerance} {power} {package}"
+
+[capacitor]
+label = "Capacitors"
+params = ["capacitance", "tolerance", "voltage_rating", "dielectric"]
+required = ["capacitance", "tolerance", "voltage_rating", "dielectric"]
+value = "{capacitance}"
+description = "CAP {capacitance} {tolerance} {voltage_rating} {dielectric} {package}"
+
+[inductor]
+label = "Inductors"
+params = ["inductance", "current_rating", "saturation_current", "dcr", "tolerance", "shielded"]
+required = ["inductance", "current_rating"]
+value = "{inductance}"
+description = "IND {inductance} {tolerance} {current_rating} {package}"
+
+[diode]
+label = "Diodes"
+params = ["diode_type", "reverse_voltage", "forward_current", "forward_voltage", "zener_voltage"]
+required = ["diode_type", "reverse_voltage"]
+value = "{mpn}"
+description = "DIODE {diode_type} {reverse_voltage} {forward_current} {package}"
+
+[diode.only_if]
+zener_voltage = { diode_type = "zener" }
+
+[connector]
+label = "Connectors"
+params = ["series", "pitch", "positions", "rows", "orientation", "gender"]
+required = ["series", "pitch", "positions"]
+value = "{mpn}"
+description = "CONN {series} {positions}P {pitch} {orientation} {gender}"

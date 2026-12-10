@@ -11,7 +11,7 @@
     fields: Field[];
     confirm: string;
     danger?: boolean;
-    run: (values: Record<string, string>) => Promise<void>;
+    run: (values: Record<string, string>) => Promise<unknown>;
   }
 </script>
 

@@ -17,6 +17,8 @@ pub struct FootprintInfo {
     pub pad_count: usize,
     /// Number of distinct non-empty pad numbers (what a symbol's pins must match).
     pub pad_numbers: usize,
+    /// The distinct non-empty pad numbers, sorted.
+    pub pad_names: Vec<String>,
     pub attributes: Vec<String>,
     pub models: Vec<String>,
     pub properties: Vec<(String, String)>,
@@ -43,6 +45,7 @@ pub fn info(doc: &Document) -> FootprintInfo {
         tags: text("tags"),
         pad_count: pads.len(),
         pad_numbers: numbers.len(),
+        pad_names: numbers.into_iter().collect(),
         attributes: root
             .find("attr")
             .map(|a| a.items.iter().skip(1).filter_map(|i| i.node.as_atom()).map(|a| a.value().into_owned()).collect())

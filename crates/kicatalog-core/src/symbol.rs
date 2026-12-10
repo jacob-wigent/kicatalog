@@ -20,6 +20,8 @@ pub struct SymbolInfo {
     pub keywords: String,
     pub fp_filters: Vec<String>,
     pub pin_count: usize,
+    /// Distinct pin numbers, sorted (what a footprint's pads must cover).
+    pub pin_numbers: Vec<String>,
     pub unit_count: usize,
     pub is_power: bool,
     /// All properties in file order, including the ones above.
@@ -52,7 +54,13 @@ pub fn info(sym: &List) -> SymbolInfo {
     let name = name(sym);
     let mut units = BTreeSet::new();
     let mut pin_count = 0;
+    let mut pin_numbers = BTreeSet::new();
     for sub in sym.find_all("symbol") {
+        for pin in sub.find_all("pin") {
+            if let Some(n) = pin.find("number").and_then(|n| n.value(1)) {
+                pin_numbers.insert(n.into_owned());
+            }
+        }
         let sub_name = sub.value(1).unwrap_or_default();
         // Unit sub-symbols are named "<name>_<unit>_<bodystyle>"; unit 0 is shared by all units.
         if let Some(rest) = sub_name.strip_prefix(&format!("{name}_"))
@@ -74,6 +82,7 @@ pub fn info(sym: &List) -> SymbolInfo {
         keywords: prop("ki_keywords"),
         fp_filters: prop("ki_fp_filters").split_whitespace().map(String::from).collect(),
         pin_count,
+        pin_numbers: pin_numbers.into_iter().collect(),
         unit_count: units.len().max(1),
         is_power: sym.find("power").is_some(),
         properties: sym

@@ -349,3 +349,162 @@ fn imported_footprint_is_stable_under_kicad_resave() {
     let fp = w.index.footprint("Passives", "R_0603_1608Metric").unwrap();
     assert!(fp.info.uid.is_some() && fp.model_status[0].in_repo);
 }
+
+// ---------------------------------------------------------------- parts (Milestone 2)
+
+use kicatalog_core::kicad_http;
+use kicatalog_core::parts::PartInput;
+
+fn resistor_input(w: &World, mpn: &str, resistance: &str) -> PartInput {
+    let sym = w.index.symbol("Passives", "R").unwrap().info.uid.clone();
+    let fp = w.index.footprint("Passives", "R_0603_1608Metric").unwrap().info.uid.clone();
+    let mut params = std::collections::BTreeMap::new();
+    for (k, v) in
+        [("package", "0603"), ("mounting", "SMD"), ("resistance", resistance), ("tolerance", "1%"), ("power", "0.1W")]
+    {
+        params.insert(k.to_string(), v.to_string());
+    }
+    PartInput {
+        part_type: "resistor".into(),
+        mpn: mpn.into(),
+        manufacturer: "Yageo".into(),
+        datasheet: "https://example.com/rc.pdf".into(),
+        symbol: sym,
+        footprint: fp,
+        params,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn registry_is_seeded_by_init() {
+    let w = World::new();
+    assert!(w.path("registry/parameters.toml").is_file());
+    assert!(!w.path("registry/.gitkeep").exists());
+    assert!(!w.index.registry.using_defaults);
+    assert!(w.index.problems.is_empty(), "{:?}", w.index.problems);
+}
+
+#[test]
+fn create_part_and_serve_it_to_kicad() {
+    let mut w = World::with_imports();
+    let input = resistor_input(&w, "RC0603FR-0710KL", "10k");
+    let out = w.run(|cx, _| ops::save_part(cx, &input));
+    assert_eq!(out.message, "Create part RC0603FR-0710KL");
+    let text = std::fs::read_to_string(w.path("parts/resistor/RC0603FR-0710KL.toml")).unwrap();
+    assert!(text.contains("resistance = 10000.0 # 10kΩ"), "{text}");
+    assert!(text.contains("mounting = \"smd\""), "enum normalised: {text}");
+    assert!(text.contains("# Passives:R\n"), "{text}");
+
+    let entry = w.index.part_by_mpn("RC0603FR-0710KL").unwrap();
+    assert!(entry.issues.is_empty(), "{:?}", entry.issues);
+    assert_eq!(entry.symbol_ref.as_deref(), Some("Passives:R"));
+    assert_eq!(w.index.symbol("Passives", "R").unwrap().used_by, 1);
+    assert_eq!(w.index.footprint("Passives", "R_0603_1608Metric").unwrap().used_by, 1);
+    assert_eq!(w.index.symbol("Passives", "R_Derived").unwrap().used_by, 0);
+
+    let cats = kicad_http::categories(&w.index);
+    assert_eq!(cats.as_array().unwrap().len(), 5, "every type is listed, even empty ones");
+    let list = kicad_http::category_parts(&w.index, "resistor");
+    let rec = &list[0];
+    assert_eq!(rec["name"], "RC0603FR-0710KL");
+    assert_eq!(rec["symbolIdStr"], "Passives:R");
+    assert_eq!(rec["description"], "RES 10kΩ 1% 100mW 0603");
+    assert_eq!(rec["exclude_from_bom"], "False");
+    let f = &rec["fields"];
+    assert_eq!(f["reference"]["value"], "R");
+    assert_eq!(f["value"]["value"], "10k");
+    assert_eq!(f["value"]["visible"], "True");
+    assert_eq!(f["footprint"]["value"], "Passives:R_0603_1608Metric");
+    assert_eq!(f["footprint"]["visible"], "False");
+    assert_eq!(f["MPN"]["value"], "RC0603FR-0710KL");
+    assert_eq!(f["Manufacturer"]["value"], "Yageo");
+    assert_eq!(f["Tolerance"]["value"], "1%");
+    assert_eq!(f["Power"]["value"], "100mW");
+    assert_eq!(f["Resistance"]["value"], "10kΩ", "unlisted params export under their label");
+    assert_eq!(f["KiCatalog_Part"]["value"], entry.part.id.as_str());
+    assert!(rec["keywords"].as_str().unwrap().contains("Yageo"));
+    assert_eq!(kicad_http::category_parts(&w.index, "nonexistent"), serde_json::json!([]));
+}
+
+#[test]
+fn invalid_parts_are_refused() {
+    let mut w = World::with_imports();
+    let mut input = resistor_input(&w, "X1", "10k");
+    input.params.remove("tolerance");
+    let err = w.try_run(|cx, _| ops::save_part(cx, &input)).unwrap_err().to_string();
+    assert!(err.contains("params.tolerance: Tolerance is required"), "{err}");
+    let mut input = resistor_input(&w, "X1", "ten k");
+    input.symbol = Some("no-such-uid".into());
+    let err = w.try_run(|cx, _| ops::save_part(cx, &input)).unwrap_err().to_string();
+    assert!(
+        err.contains("params.resistance") && err.contains("symbol: symbol no-such-uid is not in the library"),
+        "{err}"
+    );
+    let ok = resistor_input(&w, "X1", "10k");
+    w.run(|cx, _| ops::save_part(cx, &ok));
+    let dup = resistor_input(&w, "x1", "22k");
+    let err = w.try_run(|cx, _| ops::save_part(cx, &dup)).unwrap_err().to_string();
+    assert!(err.contains("another part already uses this MPN"), "{err}");
+}
+
+#[test]
+fn rename_part_moves_file_and_warns() {
+    let mut w = World::with_imports();
+    let input = resistor_input(&w, "OLD-1", "10k");
+    w.run(|cx, _| ops::save_part(cx, &input));
+    let id = w.index.part_by_mpn("OLD-1").unwrap().part.id.clone();
+    let mut renamed = resistor_input(&w, "NEW-1", "10k");
+    renamed.id = Some(id.clone());
+    let out = w.run(|cx, _| ops::save_part(cx, &renamed));
+    assert_eq!(out.message, "Rename part OLD-1 to NEW-1");
+    assert!(out.warnings.iter().any(|m| m.contains("relinked")));
+    assert!(!w.path("parts/resistor/OLD-1.toml").exists());
+    assert_eq!(w.index.part(&id).unwrap().part.mpn, "NEW-1");
+    // Case-only rename works on case-insensitive file systems too.
+    let mut cased = resistor_input(&w, "new-1", "10k");
+    cased.id = Some(id.clone());
+    w.run(|cx, _| ops::save_part(cx, &cased));
+    assert_eq!(w.index.parts.len(), 1);
+    assert_eq!(w.index.part(&id).unwrap().part.mpn, "new-1");
+}
+
+#[test]
+fn atomics_used_by_parts_are_protected_but_can_be_renamed() {
+    let mut w = World::with_imports();
+    let input = resistor_input(&w, "RC1", "10k");
+    w.run(|cx, _| ops::save_part(cx, &input));
+    w.run(|cx, _| ops::delete_item(cx, Kind::Symbol, "Passives", "R_Derived"));
+    let err = w.try_run(|cx, _| ops::delete_item(cx, Kind::Symbol, "Passives", "R")).unwrap_err().to_string();
+    assert!(err.contains("1 part(s) use Passives:R (RC1)"), "{err}");
+    let err = w.try_run(|cx, _| ops::delete_item(cx, Kind::Footprint, "Passives", "R_0603_1608Metric")).unwrap_err();
+    assert!(err.to_string().contains("RC1"));
+    // Rename the symbol: the part follows it through the id.
+    w.run(|cx, _| ops::rename_item(cx, Kind::Symbol, "Passives", "R", "R_US"));
+    let entry = w.index.part_by_mpn("RC1").unwrap();
+    assert_eq!(entry.symbol_ref.as_deref(), Some("Passives:R_US"));
+    assert_eq!(kicad_http::category_parts(&w.index, "resistor")[0]["symbolIdStr"], "Passives:R_US");
+}
+
+#[test]
+fn hand_edited_part_files_are_checked() {
+    let mut w = World::with_imports();
+    let input = resistor_input(&w, "RC2", "10k");
+    w.run(|cx, _| ops::save_part(cx, &input));
+    let path = w.path("parts/resistor/RC2.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let text = text.replace("resistance = 10000.0 # 10kΩ", "resistance = \"10k\"\n\"Resistance (Ohms)\" = 5");
+    std::fs::write(&path, text).unwrap();
+    w.index = Index::build(&w.repo, w.stock.model_dir.as_deref()).unwrap();
+    let entry = w.index.part_by_mpn("RC2").unwrap();
+    let msgs: Vec<&str> = entry.issues.iter().map(|i| i.message.as_str()).collect();
+    assert!(msgs.iter().any(|m| m.contains("stored as text \"10k\"; should be 10000")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("did you mean resistance?")), "{msgs:?}");
+    assert!(entry.has_errors());
+    assert_eq!(
+        kicad_http::category_parts(&w.index, "resistor"),
+        serde_json::json!([]),
+        "parts with errors are not served"
+    );
+    assert!(w.index.problems.iter().any(|p| p.part.as_deref() == Some(entry.part.id.as_str())));
+}

@@ -66,9 +66,11 @@
   .preview.pcb {
     background: var(--pcb-canvas);
   }
+  /* Absolutely positioned so the SVG's intrinsic size never drives the layout. */
   img {
-    max-width: 92%;
-    max-height: 88%;
+    position: absolute;
+    inset: 0;
+    margin: auto;
     width: 92%;
     height: 88%;
     object-fit: contain;

@@ -7,9 +7,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use kicatalog_core::ops::{self, Ctx, OpOutcome};
+use kicatalog_core::parts::{self, PartInput};
 use kicatalog_core::preview::repo_symbol_chain;
 use kicatalog_core::stock::StockItem;
-use kicatalog_core::{Error, Kind, footprint, fsutil, symbol};
+use kicatalog_core::{Error, Kind, footprint, fsutil, kicad_http, symbol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -26,6 +27,14 @@ pub fn router(state: Arc<AppState>, ui_dir: Option<PathBuf>) -> Router {
         .route("/api/stock/{kind}", get(stock_search))
         .route("/api/stock/{kind}/{lib}/{name}", get(stock_item))
         .route("/api/preview/{source}/{kind}/{lib}/{name}", get(preview))
+        .route("/api/parts/preview", post(part_preview))
+        .route("/api/kicad/httplib", get(httplib_file))
+        // KiCad HTTP library API (never answers list requests with an error).
+        .route("/kicad/v1", get(kicad_root))
+        .route("/kicad/v1/", get(kicad_root))
+        .route("/kicad/v1/categories.json", get(kicad_categories))
+        .route("/kicad/v1/parts/category/{file}", get(kicad_category))
+        .route("/kicad/v1/parts/{file}", get(kicad_part))
         .with_state(state);
     match ui_dir {
         Some(dir) => {
@@ -170,6 +179,13 @@ enum OpRequest {
         lib: String,
         name: String,
     },
+    SavePart {
+        part: PartInput,
+    },
+    DeletePart {
+        id: String,
+    },
+    InitRegistry,
 }
 
 fn yes() -> bool {
@@ -215,6 +231,9 @@ async fn run_op(State(s): St, Json(req): Json<OpRequest>) -> ApiResult<Json<OpRe
                 ops::import_footprint(&cx, &s.stock, &lib, &name, &dst_lib, copy_models)
             }
             OpRequest::CopyModels { lib, name } => ops::copy_models(&cx, &s.stock, &lib, &name),
+            OpRequest::SavePart { part } => ops::save_part(&cx, &part),
+            OpRequest::DeletePart { id } => ops::delete_part(&cx, &id),
+            OpRequest::InitRegistry => ops::init_registry(&cx),
         }?;
         s.rebuild_index()?;
         let commit = if use_git { s.git.commit_paths(&out.touched, &out.message)? } else { None };
@@ -344,4 +363,55 @@ async fn preview(
         svg,
     )
         .into_response())
+}
+
+// ---------------------------------------------------------------- parts
+
+/// Live feedback for the part editor: issues, generated text and the exact KiCad record.
+async fn part_preview(State(s): St, Json(input): Json<PartInput>) -> Json<Value> {
+    let idx = s.index();
+    let entry = parts::evaluate(&idx, &input);
+    let record = kicad_http::part_record(&idx, &entry);
+    Json(json!({
+        "issues": entry.issues,
+        "generated": entry.generated,
+        "symbol_ref": entry.symbol_ref,
+        "footprint_ref": entry.footprint_ref,
+        "record": record,
+    }))
+}
+
+async fn httplib_file(State(s): St) -> Response {
+    let body = serde_json::to_string_pretty(&kicad_http::httplib_file(s.port)).unwrap_or_default();
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CONTENT_DISPOSITION, "attachment; filename=\"kicatalog.kicad_httplib\""),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------- KiCad HTTP library
+
+async fn kicad_root() -> Json<Value> {
+    Json(kicad_http::root())
+}
+
+async fn kicad_categories(State(s): St) -> Json<Value> {
+    Json(kicad_http::categories(&s.index()))
+}
+
+async fn kicad_category(State(s): St, Path(file): Path<String>) -> Json<Value> {
+    let id = file.strip_suffix(".json").unwrap_or(&file);
+    Json(kicad_http::category_parts(&s.index(), id))
+}
+
+async fn kicad_part(State(s): St, Path(file): Path<String>) -> Response {
+    let id = file.strip_suffix(".json").unwrap_or(&file);
+    match kicad_http::part(&s.index(), id) {
+        Some(v) => Json(v).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "unknown part" }))).into_response(),
+    }
 }

@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::footprint::{self, FootprintInfo};
+use crate::parts::{self, Generated, Part, PartIssue};
+use crate::registry::Registry;
 use crate::repo::{FOOTPRINT_SUFFIX, LibraryRepo, PRETTY_SUFFIX, SYMDIR_SUFFIX, SYMLIB_SUFFIX};
 use crate::symbol::{self, SymbolInfo};
 use crate::table::TableEntry;
@@ -36,6 +38,8 @@ pub struct SymbolEntry {
     pub path: String,
     #[serde(flatten)]
     pub info: SymbolInfo,
+    /// Number of parts that use this symbol (0 = orphan).
+    pub used_by: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -53,6 +57,26 @@ pub struct FootprintEntry {
     #[serde(flatten)]
     pub info: FootprintInfo,
     pub model_status: Vec<ModelStatus>,
+    /// Number of parts that use this footprint (0 = orphan).
+    pub used_by: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PartEntry {
+    #[serde(flatten)]
+    pub part: Part,
+    pub path: String,
+    /// "Lib:Name" of the linked symbol / footprint, when they resolve.
+    pub symbol_ref: Option<String>,
+    pub footprint_ref: Option<String>,
+    pub generated: Generated,
+    pub issues: Vec<PartIssue>,
+}
+
+impl PartEntry {
+    pub fn has_errors(&self) -> bool {
+        self.issues.iter().any(|i| i.severity == Severity::Error)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -71,6 +95,8 @@ pub struct Problem {
     pub kind: Option<Kind>,
     pub lib: Option<String>,
     pub name: Option<String>,
+    /// Id of the part this problem is about, for part problems.
+    pub part: Option<String>,
     /// Name of an operation that fixes this problem, if one exists.
     pub fix: Option<&'static str>,
 }
@@ -80,6 +106,8 @@ pub struct Index {
     pub libraries: Vec<LibraryEntry>,
     pub symbols: Vec<SymbolEntry>,
     pub footprints: Vec<FootprintEntry>,
+    pub parts: Vec<PartEntry>,
+    pub registry: Registry,
     pub problems: Vec<Problem>,
 }
 
@@ -92,12 +120,14 @@ struct Builder<'a> {
 impl Index {
     /// Scan the repo. `stock_models` resolves `${KICADxx_3DMODEL_DIR}` model paths.
     pub fn build(repo: &LibraryRepo, stock_models: Option<&Path>) -> Result<Index> {
-        let mut b = Builder { repo, stock_models, index: Index::default() };
+        let index = Index { registry: Registry::load(repo.root()), ..Default::default() };
+        let mut b = Builder { repo, stock_models, index };
         b.scan_symbols()?;
         b.scan_footprints()?;
         b.check_tables()?;
         b.check_symbols();
         b.check_uids();
+        b.scan_parts()?;
         let mut index = b.index;
         index.problems.sort_by(|a, b| (a.severity, &a.lib, &a.name).cmp(&(b.severity, &b.lib, &b.name)));
         Ok(index)
@@ -121,6 +151,22 @@ impl Index {
 
     pub fn footprint_by_uid(&self, uid: &str) -> Option<&FootprintEntry> {
         self.footprints.iter().find(|f| f.info.uid.as_deref() == Some(uid))
+    }
+
+    pub fn part(&self, id: &str) -> Option<&PartEntry> {
+        self.parts.iter().find(|p| p.part.id == id)
+    }
+
+    pub fn part_by_mpn(&self, mpn: &str) -> Option<&PartEntry> {
+        self.parts.iter().find(|p| p.part.mpn.eq_ignore_ascii_case(mpn))
+    }
+
+    /// Parts linked to the symbol or footprint with this id.
+    pub fn parts_using(&self, uid: &str) -> Vec<&PartEntry> {
+        self.parts
+            .iter()
+            .filter(|p| p.part.symbol.as_deref() == Some(uid) || p.part.footprint.as_deref() == Some(uid))
+            .collect()
     }
 
     /// Symbols in `lib` that derive from `name`.
@@ -148,7 +194,7 @@ impl Builder<'_> {
             Some((k, l, n)) => (Some(k), Some(l.to_string()), n.map(String::from)),
             None => (None, None, None),
         };
-        self.index.problems.push(Problem { severity, code, message, kind, lib, name, fix });
+        self.index.problems.push(Problem { severity, code, message, kind, lib, name, part: None, fix });
     }
 
     fn scan_symbols(&mut self) -> Result<()> {
@@ -214,7 +260,7 @@ impl Builder<'_> {
         let n = syms.len();
         let rel = self.repo.rel(file);
         for info in syms {
-            self.index.symbols.push(SymbolEntry { lib: lib.to_string(), path: rel.clone(), info });
+            self.index.symbols.push(SymbolEntry { lib: lib.to_string(), path: rel.clone(), info, used_by: 0 });
         }
         n
     }
@@ -279,6 +325,7 @@ impl Builder<'_> {
                     path: self.repo.rel(&file),
                     info,
                     model_status,
+                    used_by: 0,
                 });
                 count += 1;
             }
@@ -357,19 +404,25 @@ impl Builder<'_> {
 
     /// Resolve inherited pin/unit counts and report missing parents.
     fn check_symbols(&mut self) {
-        let lookup: HashMap<(String, String), (usize, usize)> = self
+        let lookup: HashMap<(String, String), (usize, usize, Vec<String>)> = self
             .index
             .symbols
             .iter()
-            .map(|s| ((s.lib.clone(), s.info.name.clone()), (s.info.pin_count, s.info.unit_count)))
+            .map(|s| {
+                (
+                    (s.lib.clone(), s.info.name.clone()),
+                    (s.info.pin_count, s.info.unit_count, s.info.pin_numbers.clone()),
+                )
+            })
             .collect();
         let mut missing = Vec::new();
         for s in self.index.symbols.iter_mut() {
             if let Some(parent) = &s.info.extends {
                 match lookup.get(&(s.lib.clone(), parent.clone())) {
-                    Some(&(pins, units)) => {
-                        s.info.pin_count = pins;
-                        s.info.unit_count = units;
+                    Some((pins, units, numbers)) => {
+                        s.info.pin_count = *pins;
+                        s.info.unit_count = *units;
+                        s.info.pin_numbers = numbers.clone();
                     }
                     None => missing.push((s.lib.clone(), s.info.name.clone(), parent.clone())),
                 }
@@ -453,4 +506,158 @@ pub fn strip_stock_model_var(path: &str) -> Option<&str> {
     let digits = rest.find(|c: char| !c.is_ascii_digit())?;
     let rest = rest[digits..].strip_prefix("_3DMODEL_DIR}")?;
     Some(rest.trim_start_matches(['/', '\\']))
+}
+
+fn collect_part_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for p in fsutil::list_dir(dir)? {
+        if p.is_dir() {
+            collect_part_files(&p, out)?;
+        } else if p.extension().is_some_and(|e| e == "toml") {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+impl Builder<'_> {
+    fn part_problem(&mut self, severity: Severity, code: &'static str, message: String, part: Option<(&str, &str)>) {
+        self.index.problems.push(Problem {
+            severity,
+            code,
+            message,
+            kind: None,
+            lib: None,
+            name: part.map(|(_, mpn)| mpn.to_string()),
+            part: part.map(|(id, _)| id.to_string()),
+            fix: None,
+        });
+    }
+
+    /// Load parts, check them against the registry and the atomics, count usage.
+    fn scan_parts(&mut self) -> Result<()> {
+        let reg_problems = self.index.registry.problems.clone();
+        let using_defaults = self.index.registry.using_defaults;
+        for msg in reg_problems {
+            let (sev, fix) = if using_defaults && msg.contains("missing") {
+                (Severity::Info, Some("init_registry"))
+            } else {
+                (Severity::Error, None)
+            };
+            self.index.problems.push(Problem {
+                severity: sev,
+                code: "registry",
+                message: msg,
+                kind: None,
+                lib: None,
+                name: None,
+                part: None,
+                fix,
+            });
+        }
+
+        let mut files = Vec::new();
+        collect_part_files(&self.repo.root().join(parts::PARTS_DIR), &mut files)?;
+        for file in files {
+            let (part, mut issues) = match parts::read_file(&file) {
+                Ok(x) => x,
+                Err(e) => {
+                    self.part_problem(Severity::Error, "part_parse_error", e.to_string(), None);
+                    continue;
+                }
+            };
+            let folder = file.parent().map(fsutil::file_name).unwrap_or_default();
+            if !part.part_type.is_empty() && folder != part.part_type {
+                issues.push(PartIssue {
+                    field: "type".into(),
+                    severity: Severity::Warning,
+                    message: format!("file is in parts/{folder}/ but the part type is {}", part.part_type),
+                });
+            }
+            let stem = fsutil::file_name(&file).trim_end_matches(".toml").to_string();
+            if !part.mpn.is_empty() && stem != fsutil::file_stem_for(&part.mpn) {
+                issues.push(PartIssue {
+                    field: "mpn".into(),
+                    severity: Severity::Warning,
+                    message: format!("file name {stem}.toml does not match the MPN"),
+                });
+            }
+            issues.extend(parts::check(&self.index.registry, &self.index, &part));
+            let generated = parts::generate(&self.index.registry, &part);
+            let symbol_ref = part
+                .symbol
+                .as_deref()
+                .and_then(|u| self.index.symbol_by_uid(u))
+                .map(|s| format!("{}:{}", s.lib, s.info.name));
+            let footprint_ref = part
+                .footprint
+                .as_deref()
+                .and_then(|u| self.index.footprint_by_uid(u))
+                .map(|f| format!("{}:{}", f.lib, f.info.name));
+            self.index.parts.push(PartEntry {
+                part,
+                path: self.repo.rel(&file),
+                symbol_ref,
+                footprint_ref,
+                generated,
+                issues,
+            });
+        }
+
+        // Duplicates: the MPN is KiCad's link key, the id is ours.
+        let mut by_mpn: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut by_id: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, p) in self.index.parts.iter().enumerate() {
+            if !p.part.mpn.is_empty() {
+                by_mpn.entry(p.part.mpn.to_lowercase()).or_default().push(i);
+            }
+            if !p.part.id.is_empty() {
+                by_id.entry(p.part.id.clone()).or_default().push(i);
+            }
+        }
+        for (what, groups) in [("MPN", by_mpn), ("id", by_id)] {
+            for idxs in groups.values().filter(|v| v.len() > 1) {
+                for &i in idxs {
+                    let field = if what == "MPN" { "mpn" } else { "id" };
+                    self.index.parts[i].issues.push(PartIssue {
+                        field: field.into(),
+                        severity: Severity::Error,
+                        message: format!("{what} is shared by {} parts; it must be unique", idxs.len()),
+                    });
+                }
+            }
+        }
+
+        // Usage counts for orphan detection.
+        let mut sym_use: HashMap<String, usize> = HashMap::new();
+        let mut fp_use: HashMap<String, usize> = HashMap::new();
+        for p in &self.index.parts {
+            if let Some(u) = &p.part.symbol {
+                *sym_use.entry(u.clone()).or_default() += 1;
+            }
+            if let Some(u) = &p.part.footprint {
+                *fp_use.entry(u.clone()).or_default() += 1;
+            }
+        }
+        for s in self.index.symbols.iter_mut() {
+            s.used_by = s.info.uid.as_ref().and_then(|u| sym_use.get(u)).copied().unwrap_or(0);
+        }
+        for f in self.index.footprints.iter_mut() {
+            f.used_by = f.info.uid.as_ref().and_then(|u| fp_use.get(u)).copied().unwrap_or(0);
+        }
+
+        let issues: Vec<(String, String, PartIssue)> = self
+            .index
+            .parts
+            .iter()
+            .flat_map(|p| p.issues.iter().map(move |i| (p.part.id.clone(), p.part.mpn.clone(), i.clone())))
+            .collect();
+        for (id, mpn, i) in issues {
+            let label = if mpn.is_empty() { id.clone() } else { mpn.clone() };
+            self.part_problem(i.severity, "part", format!("part {label}: {}", i.message), Some((&id, &mpn)));
+        }
+        Ok(())
+    }
 }

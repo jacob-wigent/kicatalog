@@ -1,0 +1,26 @@
+# What a part sends to KiCad, under which field name, and whether it is visible on the
+# schematic. Reference and Value are always visible. Everything else is hidden unless
+# `visible = true`, but still reaches the BOM.
+#
+# Parameters not listed here are exported under their label when export_unlisted = true.
+# Set `export = false` on an entry to keep that data out of KiCad.
+
+export_unlisted = true
+
+[fields.mpn]
+name = "MPN"
+
+[fields.manufacturer]
+name = "Manufacturer"
+
+[fields.tolerance]
+name = "Tolerance"
+
+[fields.power]
+name = "Power"
+
+[fields.voltage_rating]
+name = "Voltage Rating"
+
+[fields.package]
+name = "Package"

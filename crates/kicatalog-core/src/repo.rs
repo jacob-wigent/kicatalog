@@ -38,6 +38,7 @@ impl LibraryRepo {
             }
         }
         let repo = LibraryRepo::open(&root)?;
+        crate::registry::Registry::write_defaults(repo.root())?;
         for kind in [Kind::Symbol, Kind::Footprint] {
             let path = repo.table_path(kind);
             if !path.exists() {
