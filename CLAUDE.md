@@ -57,8 +57,15 @@ footprints/ *.pretty libraries
 models/     3D models (consider Git LFS)
 parts/      one text file (YAML or similar) per part, so diffs and merges stay clean
 registry/   parameter registry and per-part-type templates
-maintenance-project/   KiCad project used to edit atomic libraries (see below)
+sym-lib-table, fp-lib-table   nested tables listing the atomic libraries; referenced from
+            KiCad's global tables by one hidden "KiCatalog" Table entry (see Hiding atomics)
+maintenance-project/   optional; M0 showed it is not needed for editing hidden libraries
 ```
+
+KiCad 10 itself ships each stock symbol library in both formats, as a `.kicad_sym` file and
+as a `.kicad_symdir` folder, and its stock table points at the `.kicad_sym` files. A
+`.kicad_symdir` registered as `(type "KiCad")` works in the chooser, in the Symbol Editor,
+for HTTP-part symbol resolution, and in `kicad-cli`.
 
 Generated files (search index, previews, caches) are not committed.
 
@@ -68,6 +75,13 @@ Generated files (search index, previews, caches) are not committed.
   one footprint, and optionally a datasheet and 3D model.
 - Links to symbols and footprints use **stable internal IDs**, not paths, so renaming or
   moving a library item updates the index without breaking parts. Only the GUI writes these links.
+  Decision (Milestone 1): each atomic symbol and footprint carries its ID in a hidden
+  `KiCatalog_UID` property (a UUID) inside its own file. Embedding it means a rename done in
+  KiCad's own editors keeps the link. Rules:
+  - Copying an item gives the copy a new ID; moving or renaming keeps the ID.
+  - A duplicated ID (for example from copying inside KiCad) is a health error, fixed with
+    "New id".
+  - Items without an ID are reported and get one on request.
 - MPN is the join key to the outside world (BOM export, any inventory tool). No inventory
   system is integrated or required.
 - Source of truth is plain text under git. An in-memory index may be enough; an optional
@@ -112,33 +126,73 @@ More types (ICs, transistors, crystals, switches, relays) can be added.
 
 ### KiCad integration
 
-**HTTP library server (decision).** The app serves the KiCad HTTP library API on localhost
-and provides a `.kicad_httplib` file to add to KiCad's symbol library table. Endpoints
-KiCad uses: `GET /kicad/v1/`, `categories.json`, `parts/category/{id}.json`,
-`parts/{id}.json`.
+**HTTP library server (decision, verified in M0).** The app serves the KiCad HTTP library
+API on localhost and provides a `.kicad_httplib` file to add to KiCad's symbol library table
+(KiCad stores it as `(type "HTTP")`). KiCad requests `{root_url}/v1/`, `categories.json`, and
+`parts/category/{id}.json`. It sends `Authorization: Token <token>` and a `KiCad/10.0.x`
+user agent. It never calls `parts/{id}.json` when the category list includes `fields`.
 
-- Categories map to part types (resistors, capacitors, and so on) and appear as libraries
-  in the symbol chooser. A nickname starting with a symbol sorts first.
-- Part `name` is the chooser entry (MPN or a generated readable name). `description` is a
-  one-line spec summary and is searchable. `keywords` for synonyms.
-- Part fields are name/value/visible triples. Only Reference and Value are visible on the
-  schematic; the rest are hidden fields that still reach the BOM.
-- A part record also carries a symbol ID string, exclude-from-BOM/board/sim flags, and
-  footprint filters.
-- Serving from localhost removes network lag. KiCad still caches responses with a timeout;
-  keep the timeout low during development.
+- **The category list must carry the full part record**: `symbolIdStr`, the exclude flags,
+  and every field. KiCad builds parts from the list alone, so a list entry without
+  `symbolIdStr` becomes a part with fields but no symbol graphics.
+- Categories map to part types and each one appears as its own chooser library named
+  `<nickname> - <category name>`.
+- Part `name` is the chooser entry, and **it is the link key**: a placed part is recorded as
+  `lib_id "<httplib nickname>:<part name>"`. Renaming a part breaks every placed instance
+  ("symbol not found" on Update Symbols from Library). So part names must be stable (use the
+  MPN), and a rename has to rewrite `lib_id` in schematics or be refused.
+- Chooser search matches name, description, and keywords **but not custom field values**
+  (searching a manufacturer name found nothing). Put the manufacturer and key parameters into
+  `description` or `keywords`.
+- Fields are name/value/visible triples. All of them show in the chooser's details pane;
+  the `visible` flag is respected on the canvas; all of them are written into the schematic.
+- `symbolIdStr` and the footprint field resolve against **hidden** libraries, including
+  children of a hidden nested `Table` entry, which are addressed by the child's own nickname.
+- The schematic embeds a full copy of each placed part (symbol graphics and fields in
+  `lib_symbols`), so placed parts keep rendering when the server is down.
+- Caching (KiCad 10.0.8):
+  - `categories.json` is fetched only when the library loads, effectively at KiCad startup.
+    **A new category needs a full KiCad restart**; reopening Eeschema was not enough.
+  - Part lists are re-polled in the background every `timeout_categories_seconds` (observed
+    exactly 90 s and 45 s), so new and edited parts appear in the chooser within one poll.
+    `timeout_parts_seconds` had no observable effect.
+  - Edits reach already placed parts only through Tools → Update Symbols from Library.
+- Server down or erroring (KiCad 10.0.8):
+  - Server unreachable at startup: the library is silently missing from the chooser. The
+    only sign is a warning icon in Manage Symbol Libraries ("Could not connect to server").
+  - Server comes back: KiCad does not retry until the schematic editor is closed and
+    reopened.
+  - **A non-200 response to a part-list poll after a successful load made KiCad crash** the
+    next time the chooser opened. The server must never return errors on list endpoints;
+    serve the last good data instead. It should be running before KiCad starts (reconsider
+    start-at-login defaulting to on). Worth reporting upstream.
 
-**Hiding atomics.** The global library tables list atomic libraries as hidden so they never
-appear in the chooser. A "library maintenance" KiCad project has a project-level library
-table listing the same libraries as visible, for editing symbols and footprints. The app can
-launch that project. The app may write `sym-lib-table` and `fp-lib-table` directly because
-the GUI's hidden-flag handling has had save bugs. Hiding is not a hard lock; an optional
-lint can scan `.kicad_sch` files for atomic symbols placed directly (for example, a placed
-symbol that lacks the part ID field every managed part carries). Verify first how KiCad
-records the library ID of a symbol placed from an HTTP library.
+**Hiding atomics (verified in M0).** The `(hidden)` flag hides a library from the symbol
+chooser but **not** from the Symbol Editor or Footprint Editor, which list hidden libraries
+normally. A hidden flag on a nested `Table` entry also hides every library in that table from
+the chooser. That gives the simplest setup:
 
-**Previews.** `kicad-cli sym export svg` and `kicad-cli fp export svg` render symbol and
-footprint previews for the GUI pickers.
+- One global entry per table type, `KiCatalog`, of `(type "Table")` and `(hidden)`, pointing
+  to `${KICATALOG}/sym-lib-table` (and the `fp-lib-table` equivalent) in the library repo.
+  The app owns those repo table files and never has to edit the user's global tables beyond
+  that one line. `${KICATALOG}` is defined in KiCad's path settings (`kicad_common.json`,
+  `environment.vars`). The entry must not be `(disabled)`: a disabled table is not loaded,
+  so parts could not resolve their symbols. The existing entries on this machine are
+  disabled.
+- A separate maintenance project is **not needed** for editing, because hidden libraries
+  are already editable from any project. A project-level table also **cannot** override a
+  global entry with the same nickname: the global one wins, with no warning. A maintenance
+  project could still act as a launch target, but it is optional.
+- Saving Manage Symbol Libraries in KiCad 10.0.8 kept the `(hidden)` flags. The app may
+  still write the table files directly.
+- Hiding is not a hard lock. Placement lint: a managed part has a `lib_id` of
+  `<httplib nickname>:<name>` and carries a `KiCatalog_ID` field. Any placed symbol whose
+  `lib_id` nickname is an atomic library is a violation.
+
+**Previews (verified in M0).** `kicad-cli sym export svg` works on a `.kicad_symdir` folder,
+on a single file inside one, or on a `.kicad_sym` library. `kicad-cli fp export svg` works on
+a `.pretty` folder. Both need the output directory to exist already, or they fail with
+"Failed to create file".
 
 ### Application shell and platform support
 
@@ -161,23 +215,66 @@ left, preview in the middle, properties on the right, little decoration.
 not a website opened in a browser. A browser tab is acceptable only as a development
 convenience.
 
-**Stack (open to change).** Plain Svelte with Vite (not SvelteKit) is the preferred UI
-framework, but nothing else is fixed. Shell and backend candidates:
+**Stack (decision, 2026-12-10): Tauri 2 shell, Rust backend, plain Svelte 5 + Vite UI.**
 
-- Tauri with a Rust backend: small, light, single binary; best fit for an always-on tray
-  app. Downside: backend is Rust.
-- Electron with TypeScript throughout: one language, mature cross-platform tray support,
-  identical rendering everywhere. Downside: large install size and memory use (Electron's
-  reputation is a concern for a background app).
-- Tauri shell with a TypeScript or Python sidecar backend: light shell, familiar backend
-  language, but packaging the sidecar on three platforms is extra work.
-- Others (Wails/Go, Qt, Flutter, .NET) if one turns out clearly better.
+Why:
+- It suits an always-on tray app: a small single binary with low idle memory, and official
+  plugins for tray, single instance, and start at login.
+- The backend is modest and I/O-bound, and the S-expression codec had to be custom anyway,
+  because `kiutils` turned out lossy.
+- The core library doubles as a headless CLI.
 
-Choose after the Milestone 0 spikes, weighing install size, background memory use, tray
-behavior on each OS, and how easy the backend is to maintain. Develop first as backend plus
-a browser tab with hot reload, then add the desktop shell. Webview differences between
-platforms matter with Tauri (system webviews differ on Windows, macOS, and Linux); keep the
-UI to plain SVG and standard web features.
+Rejected:
+- Electron: idle memory and install size for a background process.
+- Tauri with a sidecar: two runtimes to package per platform.
+
+Development is backend plus a browser tab with hot reload first; the desktop shell comes
+after that. System webviews differ between Windows, macOS, and Linux, so keep the UI to
+plain SVG and standard web features.
+
+### Code layout and development
+
+```
+crates/kicad-sexpr        lossless S-expression reader/writer (no KiCad semantics)
+crates/kicatalog-core     repo layout, indexer, health checks, file operations, stock
+                          import, kicad-cli previews, git; synchronous and headless
+crates/kicatalog-server   axum API on 127.0.0.1 (GUI endpoints; the KiCad HTTP library
+                          joins it in Milestone 2); settings file in the platform config dir
+crates/kicatalog-cli      `kicatalog` binary: serve | init | check | kicad
+ui/                       Svelte 5 + Vite; talks only to /api
+```
+
+- Run it:
+  - `cargo run -p kicatalog-cli -- serve --library <repo> [--ui ui/dist]`, on default port
+    7766. The library path is remembered in `<config dir>/kicatalog/settings.json`.
+  - UI with hot reload: `npm run dev` in `ui/` (port 5173, proxies `/api` to 7766).
+  - Bootstrap a library: `kicatalog init <path> --git`.
+- Tests:
+  - `cargo test` runs the codec unit tests, fixture round-trips, and end-to-end operation
+    tests against a fake stock folder, with no KiCad needed.
+  - `cargo test --release -p kicad-sexpr -- --ignored` round-trips every file of the
+    installed KiCad: 38,941 of 38,942 byte-identical. The one failure is a malformed demo
+    footprint shipped by KiCad.
+  - `npm run check` in `ui/` type-checks the UI.
+- Fixtures in `crates/kicad-sexpr/tests/fixtures` are byte-exact copies, so
+  `.gitattributes` marks them `-text`.
+- The codec keeps each node's preceding whitespace and each atom's raw text. Unmodified
+  files are written back byte-identical, including CRLF, and edits change only the touched
+  nodes. New nodes are laid out like KiCad 10, which a test checks against a real property
+  block.
+- Operations (`POST /api/ops`) run one at a time, in this order:
+  1. Refuse while a git merge, rebase, or conflict is present.
+  2. Commit any outside changes to library paths ("Record library changes made outside
+     KiCatalog"), so KiCad edits are never mixed into an app commit.
+  3. Rebuild the index.
+  4. Run the operation.
+  5. Commit only the touched paths, with a descriptive message.
+- 3D models imported with a footprint are copied to `models/<fp lib>.3dshapes/` and
+  referenced as `${KICATALOG}/models/...`. Renaming a footprint library moves that folder
+  and repoints every footprint that uses it.
+- Previews: `kicad-cli` renders into a temporary symdir or `.pretty`, and the result is
+  cached in the platform cache dir, keyed by a hash of the content and the KiCad version.
+  About 0.3 s uncached, a few ms cached.
 
 **Tray / background process (required).** KiCad only sees the parts while the server is
 running, so the app must keep running after its window is closed:
@@ -190,7 +287,9 @@ running, so the app must keep running after its window is closed:
 - Single instance: starting a second copy focuses the existing one.
 - Fixed, configurable localhost port, bound to 127.0.0.1 only, so the `.kicad_httplib`
   file stays valid across restarts.
-- If the server is down, KiCad should fail gracefully; document what the user sees.
+- If the server is down, KiCad degrades quietly but does not recover on its own, and an
+  error response can crash it (see KiCad integration). Surface server problems in the tray
+  and never return non-200 responses to KiCad.
 - Linux caveat: some desktop environments (notably GNOME) need an extension or have
   limited tray support. Verify the behavior and provide a fallback (for example a plain
   window or a CLI/service mode).
@@ -236,38 +335,131 @@ Drawing symbols and footprints stays in KiCad's own editors.
 
 ## Known facts and open questions
 
-Verify these empirically in Milestone 0 and replace each with what is observed.
+Milestone 0 was run on 2026-12-10 with KiCad 10.0.8 (the latest stable release; 10.0.9 was
+at RC1) on Windows 11. The spike scripts were throwaway and are not kept. Findings:
 
-- UNVERIFIED: whether adding parts to an existing HTTP category needs no KiCad reload, and
-  whether new categories need an Eeschema reload (one source says category lists are cached).
-- UNVERIFIED: how the symbol chooser displays custom fields from an HTTP library part.
-- Observed: in the current KiCad build, libraries hidden with the Visible flag do not show up
-  in the Symbol Editor (older versions did show them). Document the exact behavior and
-  whether the maintenance-project approach fixes it.
-- UNVERIFIED: whether a project-level library table entry overrides a global entry with the
-  same nickname.
-- Known: the IPC API in KiCad 9 and 10 is PCB-editor only. `open_library_item` works only
-  for footprints and requires the footprint editor to be open already.
-- No known way to open a specific symbol in the Symbol Editor from outside. Fallbacks:
-  launch the maintenance project and copy the item name to the clipboard; check whether
-  double-clicking a file in the project manager tree opens it in the matching editor;
-  consider desktop UI automation only as a last resort.
-- UNVERIFIED: whether a Python library such as `kiutils` handles KiCad 10 files and
-  `.kicad_symdir`. If not, write a small S-expression reader and writer and test it against
-  real libraries.
+- **Environment.** KiCad config and library tables live in `%APPDATA%\kicad\10.0\` on
+  Windows. Per KiCad's documentation they are in `~/Library/Preferences/kicad/10.0/` on
+  macOS and `~/.config/kicad/10.0/` on Linux; both are unverified on this machine. KiCad 9.0
+  and a 10.99 nightly are also installed, each with its own config folder, so tests must use
+  the 10.0 binaries. KiCad's own table files use CRLF line endings on Windows.
+- **HTTP library**: refresh, caching, field display, search, `lib_id` format, and outage
+  behavior are all documented under KiCad integration. Summary:
+  - New parts appear without a reload; new categories need a KiCad restart.
+  - Custom fields show in the chooser but are not searchable.
+  - Part names are link keys.
+  - An error response can crash KiCad 10.0.8.
+- **Hidden libraries.**
+  - Hidden libraries are excluded from the chooser, and so are children of a hidden `Table`
+    entry.
+  - They are still listed and editable in the Symbol and Footprint Editors. The earlier note
+    saying they disappear from the Symbol Editor did not reproduce; it may have come from
+    the `(disabled)` flag.
+  - Parts can reference symbols and footprints in hidden libraries.
+  - A project-level entry does **not** override a global entry with the same nickname: the
+    global one wins, silently. The maintenance-project approach is therefore unnecessary,
+    and it would not work as designed anyway.
+- **Editor launch (Windows).**
+  - `kicad.exe <project.kicad_pro>` opens the project manager.
+  - `kicad.exe --frame fpedit` opens a standalone Footprint Editor, and
+    `kicad.exe --frame fpedit <file.kicad_mod>` loads that footprint. It loads as an unsaved
+    copy, not tied to its library.
+  - The frames `kicad.exe` accepts are `pcb, fpedit, sch, calc, bm2cmp, ds, gerb`. There is
+    **no symbol editor frame**.
+  - `--frame sch` exits immediately.
+  - Passing a `.kicad_sym` file to `eeschema.exe` or `kicad.exe` gives an error.
+  - `pcbnew.exe <.kicad_mod>` and `--frame fpedit <.pretty>` give an error.
+  - No KiCad file associations are registered on this machine.
+  - Opening a specific symbol from outside is still impossible. Fallback: launch KiCad or the
+    current project, and copy the symbol name to the clipboard for the Symbol Editor's filter
+    box.
+  - IPC API in 10.0.8, read from the strings in `kiapi.dll`, `_eeschema.dll` and
+    `_pcbnew.dll` (not exercised at runtime):
+    - There is **no** open-library-item command, which corrects the earlier note that
+      `open_library_item` exists.
+    - Eeschema does have API handlers (`API_HANDLER_SCH`, `API_HANDLER_EDITOR`), and the
+      common commands include `RunAction`.
+    - Actions exist named `common.Control.showSymbolEditor` and
+      `common.Control.showFootprintEditor`. They might open an editor from outside through
+      the API, but not on a specific item. Needs a spike; the API server is off by default
+      (`api.enable_server` in `kicad_common.json`).
+- **File formats.**
+  - `kiutils` 1.4.8 is **lossy on KiCad 10 files** and must not be used for writing.
+    Re-saving changed all 87 test files: it drops `exclude_from_sim`, `in_pos_files`,
+    `duplicate_pin_numbers_are_jumpers`, `do_not_autoplace` and `generator_version`, adds
+    `tedit`, and strips `(hidden)` from library tables.
+  - A ~100-line custom S-expression reader and writer kept every token on all 87 files
+    (symdir, `.kicad_sym`, footprints, schematics, lib tables). It was byte-identical on all
+    41 KiCad-saved symdir files. Remaining byte differences only came from files written by
+    other tools (the footprint generator, KiCad 9.99, the lib-table writer).
+  - Decision: write a custom codec that keeps the original source text of untouched nodes
+    and only re-emits the nodes it edits. That guarantees minimal diffs and preserves line
+    endings.
+  - `kicad-cli sym upgrade` converts symdir → `.kicad_sym` but cannot produce a symdir; the
+    app does that split itself.
+- **New lead: Remote Symbols panel.** KiCad 10.0.6+ adds View → Panels → Remote Symbols to
+  Eeschema.
+  - The panel is an embedded web view showing a provider's `panel_url`. The page talks to
+    KiCad through a JavaScript bridge (`window.kiclient.postMessage`) using JSON RPC
+    messages, for example `PLACE_COMPONENT` according to a third-party provider's docs.
+  - Providers are configured by metadata URL. Their schemas are in
+    `share/kicad/schemas/kicad-remote-*.schema.json` and allow
+    `allow_insecure_localhost`, with auth either none or OAuth2.
+  - Picking a part downloads its assets: symbol, footprint, 3D model, SPICE. They are
+    checked against size, content type and sha256, then written into local libraries:
+    `remote_symbols.destination_dir` (default `${KIPRJMOD}/RemoteLibrary`) with a
+    `library_prefix` and optional `add_to_global_table`. The symbol can then be placed.
+  - Known limit: 10.0.x places only the first unit of a multi-unit symbol.
+  - Potential: a parametric part search inside Eeschema, served by this app on localhost.
+  - Problem: placement works by copying the part into another library, so placed parts
+    would not link to the HTTP library.
+  - Next step (after Milestone 2): read KiCad's `panel_remote_symbol.cpp` for the full RPC
+    set, and spike a localhost panel.
 - Open: whether a SQLite index is needed at all. Decide once library size is known.
+- **Symbol Editor save into a symdir** (Milestone 1, KiCad 10.0.8):
+  - KiCad's "Add Library" file picker only accepts `.kicad_sym` files, so a symdir has to
+    be registered by writing the library table (the app does this).
+  - Saving one symbol **rewrites every symbol file in that library**. It keeps one file per
+    symbol and reformats nothing, but it puts user fields before KiCad's internal `ki_*`
+    properties.
+  - So KiCatalog inserts new symbol properties before the first `ki_*` property. A test
+    checks this byte for byte against a file KiCad saved
+    (`crates/kicatalog-core/tests/fixtures`). With that, a KiCad save changes only the
+    symbol that was edited, and our `KiCatalog_UID` survives it.
+- **Footprint Editor save** (Milestone 1, KiCad 10.0.8):
+  - Saving one footprint rewrites only that `.kicad_mod`, and user properties stay in file
+    order. Appending `KiCatalog_UID` after the last property is therefore stable.
+  - KiCad adds a `(uuid …)` to every footprint item, including properties, so our property
+    is written with its own uuid.
+  - Stock footprints come from KiCad's generator script, so the first KiCad save also
+    renames the generator to `pcbnew`, adds `generator_version` and uuids, and adds the
+    `Datasheet` and `Description` fields.
+  - `kicad-cli fp upgrade --force` produces exactly the Footprint Editor's output. Footprint
+    import therefore runs it first: that cleanup lands in the import commit, and a later
+    KiCad save shows only real edits. A test checks that re-saving an imported footprint
+    is a no-op.
+  - Footprints imported without `kicad-cli` (or before this change) still get that
+    one-time cleanup on their first KiCad save.
+- Open: does a footprint from a hidden library get assigned correctly on the PCB through
+  Update PCB from Schematic? Only the chooser preview was checked.
 - Open: backend language (Rust, TypeScript, or Python) and whether Tauri is the right shell.
   The UI-as-client-of-a-localhost-API structure is the part to keep.
 - Open: tray support quality per platform, especially Linux desktop environments.
 
 ## Milestones
 
-0. **Spikes.** Fake HTTP library with a few parts: observe the chooser, field display, and
-   caching. Hidden-library behavior. Editor-launch options. Symdir support. Check KiCad
-   version (use the latest 10.0.x; point releases fixed HTTP and database library bugs).
-1. Library indexer, file manager, and previews.
+0. **Spikes.** Done 2026-12-10; findings are in the section above.
+1. Library indexer, lossless S-expression codec, file manager, and previews. Implemented
+   2026-12-10. Not done yet:
+   - "Used by" counts and orphan detection, which need parts (Milestone 2).
+   - Warning when saved schematics use an item, which needs the schematic scan
+     (Milestone 3).
+   - A file watcher; today a manual Rescan, or the next operation, picks up KiCad edits.
+   - Detecting a library file that is open in KiCad.
+   - The Tauri desktop shell and tray.
 2. Parameter registry, part editor, and HTTP server backed by real data.
-3. Maintenance project, library table management, and placement lint.
+3. Library table management (the hidden `KiCatalog` Table entry plus the repo tables),
+   placement lint, and handling of part renames in schematics.
 4. Optional distributor lookups.
 
 ## Working conventions

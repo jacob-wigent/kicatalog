@@ -1,0 +1,347 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use kicatalog_core::ops::{self, Ctx, OpOutcome};
+use kicatalog_core::preview::repo_symbol_chain;
+use kicatalog_core::stock::StockItem;
+use kicatalog_core::{Error, Kind, footprint, fsutil, symbol};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::AppState;
+
+type St = State<Arc<AppState>>;
+
+pub fn router(state: Arc<AppState>, ui_dir: Option<PathBuf>) -> Router {
+    let api = Router::new()
+        .route("/api/status", get(status))
+        .route("/api/index", get(index))
+        .route("/api/rescan", post(rescan))
+        .route("/api/ops", post(run_op))
+        .route("/api/stock/{kind}", get(stock_search))
+        .route("/api/stock/{kind}/{lib}/{name}", get(stock_item))
+        .route("/api/preview/{source}/{kind}/{lib}/{name}", get(preview))
+        .with_state(state);
+    match ui_dir {
+        Some(dir) => {
+            let index = dir.join("index.html");
+            api.fallback_service(
+                tower_http::services::ServeDir::new(dir).fallback(tower_http::services::ServeFile::new(index)),
+            )
+        }
+        None => api,
+    }
+}
+
+// ---------------------------------------------------------------- errors
+
+pub struct ApiError(Error);
+
+impl From<Error> for ApiError {
+    fn from(e: Error) -> Self {
+        ApiError(e)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let code = match &self.0 {
+            Error::NotFound(_) => StatusCode::NOT_FOUND,
+            Error::Conflict(_) => StatusCode::CONFLICT,
+            Error::Invalid(_) | Error::Parse { .. } => StatusCode::BAD_REQUEST,
+            Error::Io { .. } | Error::Tool(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (code, Json(json!({ "error": self.0.to_string() }))).into_response()
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+/// Run blocking core work off the async runtime.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> kicatalog_core::Result<T> + Send + 'static) -> ApiResult<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| ApiError(Error::Tool(format!("worker failed: {e}"))))?
+        .map_err(ApiError)
+}
+
+// ---------------------------------------------------------------- status and index
+
+async fn status(State(s): St) -> ApiResult<Json<Value>> {
+    let st = s.clone();
+    let git = blocking(move || st.git.status()).await?;
+    let idx = s.index();
+    Ok(Json(json!({
+        "library": s.repo.root(),
+        "kicad": s.install,
+        "preview_available": s.previewer.is_some(),
+        "git": git,
+        "counts": {
+            "symbols": idx.symbols.len(),
+            "footprints": idx.footprints.len(),
+            "libraries": idx.libraries.len(),
+            "problems": idx.problems.len(),
+        },
+    })))
+}
+
+async fn index(State(s): St) -> Response {
+    Json(&*s.index()).into_response()
+}
+
+async fn rescan(State(s): St) -> ApiResult<Json<Value>> {
+    let idx = blocking(move || s.rebuild_index()).await?;
+    Ok(Json(json!({ "symbols": idx.symbols.len(), "footprints": idx.footprints.len() })))
+}
+
+// ---------------------------------------------------------------- operations
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum OpRequest {
+    CreateLibrary {
+        kind: Kind,
+        name: String,
+    },
+    RenameLibrary {
+        kind: Kind,
+        old: String,
+        new: String,
+    },
+    DeleteLibrary {
+        kind: Kind,
+        name: String,
+    },
+    CopyItem {
+        kind: Kind,
+        lib: String,
+        name: String,
+        dst_lib: String,
+        new_name: Option<String>,
+    },
+    RenameItem {
+        kind: Kind,
+        lib: String,
+        old: String,
+        new: String,
+    },
+    MoveItem {
+        kind: Kind,
+        lib: String,
+        name: String,
+        dst_lib: String,
+    },
+    DeleteItem {
+        kind: Kind,
+        lib: String,
+        name: String,
+    },
+    AssignUids {
+        kind: Option<Kind>,
+        lib: Option<String>,
+    },
+    RegenerateUid {
+        kind: Kind,
+        lib: String,
+        name: String,
+    },
+    SyncTables,
+    ConvertToSymdir {
+        lib: String,
+    },
+    ImportSymbol {
+        lib: String,
+        name: String,
+        dst_lib: String,
+    },
+    ImportFootprint {
+        lib: String,
+        name: String,
+        dst_lib: String,
+        #[serde(default = "yes")]
+        copy_models: bool,
+    },
+    CopyModels {
+        lib: String,
+        name: String,
+    },
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Serialize)]
+struct OpResponse {
+    message: String,
+    warnings: Vec<String>,
+    commit: Option<String>,
+}
+
+async fn run_op(State(s): St, Json(req): Json<OpRequest>) -> ApiResult<Json<OpResponse>> {
+    let _guard = s.op_lock.lock().await;
+    let st = s.clone();
+    let resp = blocking(move || {
+        let s = st;
+        let use_git = s.git.is_repo();
+        if use_git {
+            s.git.ensure_editable()?;
+            s.git.snapshot_external_changes()?;
+        }
+        // Start from the files as they are now (KiCad may have changed them).
+        let index = s.rebuild_index()?;
+        let cx = Ctx { repo: &s.repo, index: &index, kicad_cli: s.install.kicad_cli.as_deref() };
+        let out: OpOutcome = match req {
+            OpRequest::CreateLibrary { kind, name } => ops::create_library(&cx, kind, &name),
+            OpRequest::RenameLibrary { kind, old, new } => ops::rename_library(&cx, kind, &old, &new),
+            OpRequest::DeleteLibrary { kind, name } => ops::delete_library(&cx, kind, &name),
+            OpRequest::CopyItem { kind, lib, name, dst_lib, new_name } => {
+                ops::copy_item(&cx, kind, &lib, &name, &dst_lib, new_name.as_deref().filter(|n| !n.is_empty()))
+            }
+            OpRequest::RenameItem { kind, lib, old, new } => ops::rename_item(&cx, kind, &lib, &old, &new),
+            OpRequest::MoveItem { kind, lib, name, dst_lib } => ops::move_item(&cx, kind, &lib, &name, &dst_lib),
+            OpRequest::DeleteItem { kind, lib, name } => ops::delete_item(&cx, kind, &lib, &name),
+            OpRequest::AssignUids { kind, lib } => ops::assign_uids(&cx, kind.zip(lib.as_deref())),
+            OpRequest::RegenerateUid { kind, lib, name } => ops::regenerate_uid(&cx, kind, &lib, &name),
+            OpRequest::SyncTables => ops::sync_tables(&cx),
+            OpRequest::ConvertToSymdir { lib } => ops::convert_to_symdir(&cx, &lib),
+            OpRequest::ImportSymbol { lib, name, dst_lib } => ops::import_symbol(&cx, &s.stock, &lib, &name, &dst_lib),
+            OpRequest::ImportFootprint { lib, name, dst_lib, copy_models } => {
+                ops::import_footprint(&cx, &s.stock, &lib, &name, &dst_lib, copy_models)
+            }
+            OpRequest::CopyModels { lib, name } => ops::copy_models(&cx, &s.stock, &lib, &name),
+        }?;
+        s.rebuild_index()?;
+        let commit = if use_git { s.git.commit_paths(&out.touched, &out.message)? } else { None };
+        Ok(OpResponse { message: out.message, warnings: out.warnings, commit })
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+// ---------------------------------------------------------------- stock libraries
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+}
+
+fn parse_kind(k: &str) -> ApiResult<Kind> {
+    match k {
+        "symbol" => Ok(Kind::Symbol),
+        "footprint" => Ok(Kind::Footprint),
+        _ => Err(ApiError(Error::Invalid(format!("unknown kind {k}")))),
+    }
+}
+
+async fn stock_search(State(s): St, Path(kind): Path<String>, Query(q): Query<SearchQuery>) -> ApiResult<Json<Value>> {
+    let kind = parse_kind(&kind)?;
+    let cached = s.stock_catalog.read().expect("stock lock").get(&kind).cloned();
+    let catalog = match cached {
+        Some(c) => c,
+        None => {
+            let st = s.clone();
+            let items = Arc::new(blocking(move || st.stock.catalog(kind)).await?);
+            s.stock_catalog.write().expect("stock lock").insert(kind, items.clone());
+            items
+        }
+    };
+    let terms: Vec<String> = q.q.to_lowercase().split_whitespace().map(String::from).collect();
+    let limit = q.limit.unwrap_or(300).min(2000);
+    let matches: Vec<&StockItem> = catalog
+        .iter()
+        .filter(|i| {
+            let hay = format!("{}:{}", i.lib, i.name).to_lowercase();
+            terms.iter().all(|t| hay.contains(t.as_str()))
+        })
+        .collect();
+    Ok(Json(json!({ "total": matches.len(), "items": &matches[..matches.len().min(limit)] })))
+}
+
+async fn stock_item(State(s): St, Path((kind, lib, name)): Path<(String, String, String)>) -> ApiResult<Json<Value>> {
+    let kind = parse_kind(&kind)?;
+    let v = blocking(move || -> kicatalog_core::Result<Value> {
+        Ok(match kind {
+            Kind::Symbol => {
+                let chain = s.stock.symbol_files(&lib, &name)?;
+                let mut info = symbol::info(symbol::single(&chain[0].1)?);
+                if let Some((_, root)) = chain.last().filter(|_| chain.len() > 1) {
+                    let base = symbol::info(symbol::single(root)?);
+                    info.pin_count = base.pin_count;
+                    info.unit_count = base.unit_count;
+                }
+                json!({ "lib": lib, "info": info })
+            }
+            Kind::Footprint => {
+                let doc = fsutil::read_doc(&s.stock.footprint_path(&lib, &name)?)?;
+                json!({ "lib": lib, "info": footprint::info(&doc) })
+            }
+        })
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+// ---------------------------------------------------------------- previews
+
+#[derive(Deserialize)]
+struct PreviewQuery {
+    unit: Option<usize>,
+}
+
+async fn preview(
+    State(s): St,
+    Path((source, kind, lib, name)): Path<(String, String, String, String)>,
+    Query(q): Query<PreviewQuery>,
+) -> ApiResult<Response> {
+    let kind = parse_kind(&kind)?;
+    let stock = match source.as_str() {
+        "repo" => false,
+        "stock" => true,
+        _ => return Err(ApiError(Error::Invalid(format!("unknown source {source}")))),
+    };
+    let (svg, units) = blocking(move || -> kicatalog_core::Result<(String, usize)> {
+        let pv =
+            s.previewer.as_ref().ok_or_else(|| Error::Tool("previews need kicad-cli, which was not found".into()))?;
+        let files = match kind {
+            Kind::Symbol => {
+                let chain = if stock {
+                    s.stock.symbol_files(&lib, &name)?
+                } else {
+                    repo_symbol_chain(&s.repo, &s.index(), &lib, &name)?
+                };
+                pv.symbol(&name, &chain)?
+            }
+            Kind::Footprint => {
+                let path = if stock {
+                    s.stock.footprint_path(&lib, &name)?
+                } else {
+                    let idx = s.index();
+                    let fp =
+                        idx.footprint(&lib, &name).ok_or_else(|| Error::NotFound(format!("footprint {lib}:{name}")))?;
+                    s.repo.root().join(&fp.path)
+                };
+                vec![pv.footprint(&name, &fsutil::read_doc(&path)?)?]
+            }
+        };
+        let unit = q.unit.unwrap_or(1).clamp(1, files.len());
+        Ok((fsutil::read(&files[unit - 1])?, files.len()))
+    })
+    .await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/svg+xml".to_string()),
+            (header::CACHE_CONTROL, "no-store".into()),
+            (header::HeaderName::from_static("x-unit-count"), units.to_string()),
+        ],
+        svg,
+    )
+        .into_response())
+}

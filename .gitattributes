@@ -1,0 +1,3 @@
+# KiCad fixtures must stay byte-exact (line endings included)
+crates/kicad-sexpr/tests/fixtures/** -text
+crates/kicatalog-core/tests/fixtures/** -text

@@ -1,0 +1,9 @@
+[package]
+name = "kicad-sexpr"
+description = "Lossless S-expression reader/writer for KiCad files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true

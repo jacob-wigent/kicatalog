@@ -1,0 +1,351 @@
+//! End-to-end tests of the file operations on a throwaway library repo, importing from a
+//! fake "stock" folder built from real KiCad files (no KiCad installation needed).
+
+use std::path::{Path, PathBuf};
+
+use kicatalog_core::index::Index;
+use kicatalog_core::ops::{self, Ctx, OpOutcome};
+use kicatalog_core::stock::Stock;
+use kicatalog_core::{Kind, LibraryRepo, Result, UID_PROPERTY, footprint, fsutil, git::Git, symbol};
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad-sexpr/tests/fixtures");
+
+struct World {
+    _tmp: tempfile::TempDir,
+    repo: LibraryRepo,
+    stock: Stock,
+    index: Index,
+    /// Real kicad-cli for tests that need KiCad; None keeps the other tests KiCad-free.
+    cli: Option<PathBuf>,
+}
+
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(Path::new(FIXTURES).join(name)).unwrap()
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// A fake KiCad share dir: Device:R, a derived Device:R_Derived, Resistor_SMD:R_0603 + model.
+fn make_stock(root: &Path) -> Stock {
+    let r = fixture("R.kicad_sym");
+    write(&root.join("symbols/Device.kicad_symdir/R.kicad_sym"), &r);
+    let derived = "(kicad_symbol_lib\n\t(version 20251024)\n\t(generator \"kicad_symbol_editor\")\n\t(generator_version \"10.0\")\n\t(symbol \"R_Derived\"\n\t\t(extends \"R\")\n\t\t(property \"Reference\" \"R\"\n\t\t\t(at 0 0 0)\n\t\t\t(effects\n\t\t\t\t(font\n\t\t\t\t\t(size 1.27 1.27)\n\t\t\t\t)\n\t\t\t)\n\t\t)\n\t\t(embedded_fonts no)\n\t)\n)\n";
+    write(&root.join("symbols/Device.kicad_symdir/R_Derived.kicad_sym"), derived);
+    write(
+        &root.join("footprints/Resistor_SMD.pretty/R_0603_1608Metric.kicad_mod"),
+        &fixture("R_0603_1608Metric.kicad_mod"),
+    );
+    write(&root.join("3dmodels/Resistor_SMD.3dshapes/R_0603_1608Metric.step"), "ISO-10303-21; fake model");
+    Stock {
+        symbol_dir: Some(root.join("symbols")),
+        footprint_dir: Some(root.join("footprints")),
+        model_dir: Some(root.join("3dmodels")),
+    }
+}
+
+impl World {
+    fn new() -> World {
+        let tmp = tempfile::tempdir().unwrap();
+        let stock = make_stock(&tmp.path().join("stock"));
+        let repo = LibraryRepo::init(tmp.path().join("lib")).unwrap();
+        let index = Index::build(&repo, stock.model_dir.as_deref()).unwrap();
+        World { _tmp: tmp, repo, stock, index, cli: None }
+    }
+
+    fn run(&mut self, f: impl FnOnce(&Ctx, &Stock) -> Result<OpOutcome>) -> OpOutcome {
+        self.try_run(f).unwrap_or_else(|e| panic!("operation failed: {e}"))
+    }
+
+    fn try_run(&mut self, f: impl FnOnce(&Ctx, &Stock) -> Result<OpOutcome>) -> Result<OpOutcome> {
+        let out = f(&Ctx { repo: &self.repo, index: &self.index, kicad_cli: self.cli.as_deref() }, &self.stock)?;
+        self.index = Index::build(&self.repo, self.stock.model_dir.as_deref())?;
+        Ok(out)
+    }
+
+    fn problems(&self, code: &str) -> usize {
+        self.index.problems.iter().filter(|p| p.code == code).count()
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.repo.root().join(rel)
+    }
+
+    /// Standard setup: libraries "Passives" (symbols + footprints), stock items imported.
+    fn with_imports() -> World {
+        let mut w = World::new();
+        w.run(|cx, _| ops::create_library(cx, Kind::Symbol, "Passives"));
+        w.run(|cx, _| ops::create_library(cx, Kind::Footprint, "Passives"));
+        w.run(|cx, s| ops::import_symbol(cx, s, "Device", "R_Derived", "Passives"));
+        w.run(|cx, s| ops::import_footprint(cx, s, "Resistor_SMD", "R_0603_1608Metric", "Passives", true));
+        w
+    }
+}
+
+#[test]
+fn create_library_registers_it_in_the_table() {
+    let mut w = World::new();
+    w.run(|cx, _| ops::create_library(cx, Kind::Symbol, "Passives"));
+    let lib = w.index.library(Kind::Symbol, "Passives").unwrap();
+    assert!(lib.in_table);
+    let table = std::fs::read_to_string(w.path("sym-lib-table")).unwrap();
+    assert!(table.contains(r#"(lib (name "Passives") (type "KiCad") (uri "${KICATALOG}/symbols/Passives.kicad_symdir") (options "") (descr ""))"#), "{table}");
+    assert!(w.try_run(|cx, _| ops::create_library(cx, Kind::Symbol, "Passives")).is_err());
+    assert!(w.try_run(|cx, _| ops::create_library(cx, Kind::Symbol, "Bad:Name")).is_err());
+    assert!(w.index.problems.is_empty(), "{:?}", w.index.problems);
+}
+
+#[test]
+fn import_derived_symbol_brings_parent_and_ids() {
+    let w = World::with_imports();
+    let child = w.index.symbol("Passives", "R_Derived").unwrap();
+    let parent = w.index.symbol("Passives", "R").unwrap();
+    assert_eq!(child.info.extends.as_deref(), Some("R"));
+    assert_eq!(child.info.pin_count, 2, "pins are inherited from the parent");
+    assert!(child.info.uid.is_some() && parent.info.uid.is_some());
+    assert_ne!(child.info.uid, parent.info.uid);
+    assert!(w.index.problems.is_empty(), "{:?}", w.index.problems);
+}
+
+#[test]
+fn import_is_lossless_apart_from_the_id_property() {
+    let w = World::with_imports();
+    let stock = fixture("R.kicad_sym");
+    let imported = std::fs::read_to_string(w.path("symbols/Passives.kicad_symdir/R.kicad_sym")).unwrap();
+    let uid = w.index.symbol("Passives", "R").unwrap().info.uid.clone().unwrap();
+    // Remove the inserted property block (11 lines in KiCad's layout) and compare.
+    let lines: Vec<&str> = imported.split("\r\n").collect();
+    let start = lines.iter().position(|l| l.contains(UID_PROPERTY)).unwrap();
+    assert!(lines[start].ends_with(&format!("\"{uid}\"")));
+    assert_eq!(lines[start + 10], "\t\t)");
+    let without: Vec<&str> = lines[..start].iter().chain(lines[start + 11..].iter()).copied().collect();
+    assert_eq!(without.join("\r\n"), stock);
+}
+
+#[test]
+fn footprint_import_copies_models_into_the_repo() {
+    let w = World::with_imports();
+    let fp = w.index.footprint("Passives", "R_0603_1608Metric").unwrap();
+    assert_eq!(fp.info.models, vec!["${KICATALOG}/models/Passives.3dshapes/R_0603_1608Metric.step"]);
+    assert!(fp.model_status[0].exists && fp.model_status[0].in_repo);
+    assert!(w.path("models/Passives.3dshapes/R_0603_1608Metric.step").is_file());
+    assert!(fp.info.uid.is_some());
+}
+
+#[test]
+fn footprint_import_without_models_is_flagged() {
+    let mut w = World::new();
+    w.run(|cx, _| ops::create_library(cx, Kind::Footprint, "Passives"));
+    let out = w.run(|cx, s| ops::import_footprint(cx, s, "Resistor_SMD", "R_0603_1608Metric", "Passives", false));
+    assert!(
+        out.warnings.iter().any(|w| w.contains("3D models still point into the KiCad installation")),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(w.problems("model_outside_repo"), 1);
+    w.run(|cx, s| ops::copy_models(cx, s, "Passives", "R_0603_1608Metric"));
+    assert_eq!(w.problems("model_outside_repo"), 0);
+}
+
+#[test]
+fn rename_parent_updates_children() {
+    let mut w = World::with_imports();
+    let uid = w.index.symbol("Passives", "R").unwrap().info.uid.clone();
+    w.run(|cx, _| ops::rename_item(cx, Kind::Symbol, "Passives", "R", "R_US"));
+    let renamed = w.index.symbol("Passives", "R_US").unwrap();
+    assert_eq!(renamed.info.uid, uid, "identity survives a rename");
+    assert_eq!(renamed.info.unit_count, 1);
+    assert_eq!(w.index.symbol("Passives", "R_Derived").unwrap().info.extends.as_deref(), Some("R_US"));
+    let text = std::fs::read_to_string(w.path("symbols/Passives.kicad_symdir/R_US.kicad_sym")).unwrap();
+    assert!(text.contains("(symbol \"R_US_0_1\"") && !text.contains("(symbol \"R_0_1\""));
+    assert!(!w.path("symbols/Passives.kicad_symdir/R.kicad_sym").exists());
+    assert!(w.index.problems.is_empty(), "{:?}", w.index.problems);
+}
+
+#[test]
+fn parent_cannot_be_deleted_or_moved_while_children_exist() {
+    let mut w = World::with_imports();
+    w.run(|cx, _| ops::create_library(cx, Kind::Symbol, "Other"));
+    assert!(w.try_run(|cx, _| ops::delete_item(cx, Kind::Symbol, "Passives", "R")).is_err());
+    assert!(w.try_run(|cx, _| ops::move_item(cx, Kind::Symbol, "Passives", "R", "Other")).is_err());
+    assert!(
+        w.try_run(|cx, _| ops::move_item(cx, Kind::Symbol, "Passives", "R_Derived", "Other")).is_err(),
+        "parent missing in Other"
+    );
+    w.run(|cx, _| ops::delete_item(cx, Kind::Symbol, "Passives", "R_Derived"));
+    w.run(|cx, _| ops::move_item(cx, Kind::Symbol, "Passives", "R", "Other"));
+    assert!(w.index.symbol("Other", "R").is_some());
+}
+
+#[test]
+fn copy_assigns_new_identity_and_brings_parent() {
+    let mut w = World::with_imports();
+    w.run(|cx, _| ops::create_library(cx, Kind::Symbol, "Other"));
+    w.run(|cx, _| ops::copy_item(cx, Kind::Symbol, "Passives", "R_Derived", "Other", Some("R_Copy")));
+    let copy = w.index.symbol("Other", "R_Copy").unwrap();
+    assert_eq!(copy.info.extends.as_deref(), Some("R"));
+    assert!(w.index.symbol("Other", "R").is_some(), "parent copied along");
+    assert_ne!(copy.info.uid, w.index.symbol("Passives", "R_Derived").unwrap().info.uid);
+    assert!(w.index.problems.is_empty(), "{:?}", w.index.problems);
+}
+
+#[test]
+fn footprint_rename_move_and_library_rename_retarget_symbols() {
+    let mut w = World::with_imports();
+    // Give the symbol a default footprint pointing at the imported one.
+    let sym_path = w.path("symbols/Passives.kicad_symdir/R.kicad_sym");
+    let mut doc = fsutil::read_doc(&sym_path).unwrap();
+    symbol::set_property(symbol::single_mut(&mut doc).unwrap(), "Footprint", "Passives:R_0603_1608Metric");
+    fsutil::write_doc(&sym_path, &doc).unwrap();
+    w.index = Index::build(&w.repo, w.stock.model_dir.as_deref()).unwrap();
+
+    w.run(|cx, _| ops::rename_item(cx, Kind::Footprint, "Passives", "R_0603_1608Metric", "R_0603"));
+    assert_eq!(w.index.symbol("Passives", "R").unwrap().info.footprint, "Passives:R_0603");
+
+    w.run(|cx, _| ops::create_library(cx, Kind::Footprint, "Chip"));
+    w.run(|cx, _| ops::move_item(cx, Kind::Footprint, "Passives", "R_0603", "Chip"));
+    assert_eq!(w.index.symbol("Passives", "R").unwrap().info.footprint, "Chip:R_0603");
+
+    // Library rename moves the model folder of that library and rewrites model paths.
+    w.run(|cx, _| ops::rename_library(cx, Kind::Footprint, "Passives", "Resistors"));
+    assert!(w.path("models/Resistors.3dshapes/R_0603_1608Metric.step").is_file());
+    w.run(|cx, _| ops::rename_library(cx, Kind::Footprint, "Chip", "SMD"));
+    assert_eq!(w.index.symbol("Passives", "R").unwrap().info.footprint, "SMD:R_0603");
+    let fp = w.index.footprint("SMD", "R_0603").unwrap();
+    // The model was imported into Passives' model folder; that folder moved with the
+    // Passives -> Resistors rename, and this footprint (by then in Chip) was repointed.
+    assert_eq!(fp.info.models, vec!["${KICATALOG}/models/Resistors.3dshapes/R_0603_1608Metric.step"]);
+    assert!(fp.model_status[0].exists, "{:?}", fp.model_status);
+    assert!(w.index.problems.is_empty(), "{:?}", w.index.problems);
+}
+
+#[test]
+fn duplicate_and_missing_ids_are_reported_and_fixable() {
+    let mut w = World::with_imports();
+    let src = w.path("symbols/Passives.kicad_symdir/R.kicad_sym");
+    let mut doc = fsutil::read_doc(&src).unwrap();
+    symbol::rename(symbol::single_mut(&mut doc).unwrap(), "R_Dup");
+    fsutil::write_doc(&w.path("symbols/Passives.kicad_symdir/R_Dup.kicad_sym"), &doc).unwrap();
+    let fp_path = w.path("footprints/Passives.pretty/R_0603_1608Metric.kicad_mod");
+    let mut fp = fsutil::read_doc(&fp_path).unwrap();
+    let uid_pos = fp
+        .root
+        .items
+        .iter()
+        .position(|i| i.node.as_list().is_some_and(|l| l.value(1).as_deref() == Some(UID_PROPERTY)))
+        .unwrap();
+    fp.root.remove(uid_pos);
+    fsutil::write_doc(&fp_path, &fp).unwrap();
+    w.index = Index::build(&w.repo, w.stock.model_dir.as_deref()).unwrap();
+    assert_eq!(w.problems("duplicate_uid"), 2);
+    assert_eq!(w.problems("missing_uid"), 1);
+    w.run(|cx, _| ops::regenerate_uid(cx, Kind::Symbol, "Passives", "R_Dup"));
+    w.run(|cx, _| ops::assign_uids(cx, None));
+    assert!(w.index.problems.is_empty(), "{:?}", w.index.problems);
+    assert!(footprint::get_property(&fsutil::read_doc(&fp_path).unwrap(), UID_PROPERTY).is_some());
+}
+
+#[test]
+fn tables_sync_and_single_file_conversion() {
+    let mut w = World::new();
+    // A single-file library dropped in by hand, not registered anywhere.
+    let mut single = fixture("R.kicad_sym");
+    single = single.replacen("\t(symbol \"R\"", "\t(symbol \"R2\"\r\n\t\t(in_bom yes)\r\n\t)\r\n\t(symbol \"R\"", 1);
+    write(&w.path("symbols/Legacy.kicad_sym"), &single);
+    std::fs::create_dir_all(w.path("footprints/Loose.pretty")).unwrap();
+    w.index = Index::build(&w.repo, None).unwrap();
+    assert_eq!(w.problems("not_in_table"), 2);
+    assert_eq!(w.problems("single_file_library"), 1);
+    w.run(|cx, _| ops::sync_tables(cx));
+    assert_eq!(w.problems("not_in_table"), 0);
+    w.run(|cx, _| ops::convert_to_symdir(cx, "Legacy"));
+    assert!(w.path("symbols/Legacy.kicad_symdir/R.kicad_sym").is_file());
+    assert!(w.path("symbols/Legacy.kicad_symdir/R2.kicad_sym").is_file());
+    assert!(!w.path("symbols/Legacy.kicad_sym").exists());
+    // The converted R file is the stock symdir file byte for byte.
+    assert_eq!(
+        std::fs::read_to_string(w.path("symbols/Legacy.kicad_symdir/R.kicad_sym")).unwrap(),
+        fixture("R.kicad_sym")
+    );
+    assert_eq!(w.problems("missing_uid"), 2);
+    assert_eq!(w.index.problems.iter().filter(|p| p.code != "missing_uid").count(), 0, "{:?}", w.index.problems);
+    // Library tables: removing a folder by hand leaves an orphan entry that sync removes.
+    std::fs::remove_dir(w.path("footprints/Loose.pretty")).unwrap();
+    w.index = Index::build(&w.repo, None).unwrap();
+    assert_eq!(w.problems("table_orphan"), 1);
+    w.run(|cx, _| ops::sync_tables(cx));
+    assert_eq!(w.problems("table_orphan"), 0);
+}
+
+#[test]
+fn empty_library_delete_only() {
+    let mut w = World::with_imports();
+    assert!(w.try_run(|cx, _| ops::delete_library(cx, Kind::Symbol, "Passives")).is_err());
+    w.run(|cx, _| ops::create_library(cx, Kind::Symbol, "Empty"));
+    w.run(|cx, _| ops::delete_library(cx, Kind::Symbol, "Empty"));
+    assert!(w.index.library(Kind::Symbol, "Empty").is_none());
+    assert!(!std::fs::read_to_string(w.path("sym-lib-table")).unwrap().contains("Empty"));
+}
+
+fn git_available() -> bool {
+    std::process::Command::new("git").arg("--version").output().is_ok()
+}
+
+#[test]
+fn git_commits_each_operation_and_snapshots_outside_changes() {
+    if !git_available() {
+        return;
+    }
+    let mut w = World::new();
+    let git = Git::new(w.repo.root());
+    git.init().unwrap();
+    for (k, v) in [("user.name", "KiCatalog Test"), ("user.email", "test@example.invalid")] {
+        std::process::Command::new("git").arg("-C").arg(w.repo.root()).args(["config", k, v]).output().unwrap();
+    }
+    let paths: Vec<PathBuf> = kicatalog_core::git::LIBRARY_PATHS.iter().map(|p| w.repo.root().join(p)).collect();
+    assert!(git.commit_paths(&paths, "Initial library").unwrap().is_some());
+    let out = w.run(|cx, _| ops::create_library(cx, Kind::Symbol, "Passives"));
+    git.ensure_editable().unwrap();
+    assert!(git.commit_paths(&out.touched, &out.message).unwrap().is_some());
+    assert_eq!(git.status().unwrap().dirty, 0);
+
+    // A change made "in KiCad" plus an unrelated file outside the library paths.
+    write(&w.path("symbols/Passives.kicad_symdir/Drawn.kicad_sym"), &fixture("R.kicad_sym"));
+    write(&w.path("notes.txt"), "not library content");
+    assert!(git.snapshot_external_changes().unwrap().is_some());
+    let st = git.status().unwrap();
+    assert_eq!(st.dirty, 1, "only notes.txt remains uncommitted");
+    assert!(git.snapshot_external_changes().unwrap().is_none());
+    let log =
+        std::process::Command::new("git").arg("-C").arg(w.repo.root()).args(["log", "--format=%s"]).output().unwrap();
+    let log = String::from_utf8_lossy(&log.stdout);
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        ["Record library changes made outside KiCatalog", "Create symbol library Passives", "Initial library"]
+    );
+}
+
+/// With a real kicad-cli, imported footprints are normalised so that re-saving them in
+/// KiCad (equivalent to `kicad-cli fp upgrade --force`, verified against a Footprint
+/// Editor save) changes nothing at all.
+#[test]
+fn imported_footprint_is_stable_under_kicad_resave() {
+    let Some(cli) = kicatalog_core::KicadInstall::detect(&Default::default()).kicad_cli else {
+        eprintln!("kicad-cli not found; skipping");
+        return;
+    };
+    let mut w = World::new();
+    w.cli = Some(cli.clone());
+    w.run(|cx, _| ops::create_library(cx, Kind::Footprint, "Passives"));
+    let out = w.run(|cx, s| ops::import_footprint(cx, s, "Resistor_SMD", "R_0603_1608Metric", "Passives", true));
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let path = w.path("footprints/Passives.pretty/R_0603_1608Metric.kicad_mod");
+    let imported = std::fs::read_to_string(&path).unwrap();
+    assert!(imported.contains("(generator \"pcbnew\")"), "normalised by kicad-cli");
+    let resaved = kicatalog_core::kicad::normalize_footprint(&cli, "R_0603_1608Metric", &imported).unwrap();
+    assert_eq!(resaved, imported);
+    let fp = w.index.footprint("Passives", "R_0603_1608Metric").unwrap();
+    assert!(fp.info.uid.is_some() && fp.model_status[0].in_repo);
+}

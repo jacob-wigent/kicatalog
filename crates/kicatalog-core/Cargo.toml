@@ -1,0 +1,16 @@
+[package]
+name = "kicatalog-core"
+description = "Library repo model, indexer and file operations for KiCatalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kicad-sexpr.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+dirs.workspace = true
+tempfile.workspace = true
