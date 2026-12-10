@@ -198,6 +198,51 @@ export interface StockItem {
   name: string;
 }
 
+export interface SetupItem {
+  key: string;
+  label: string;
+  status: 'ok' | 'missing' | 'differs';
+  detail: string;
+}
+
+export interface SetupReport {
+  config_dir: string | null;
+  httplib_path: string;
+  items: SetupItem[];
+  removals: string[];
+  notes: string[];
+  kicad_running: string[];
+  all_ok: boolean;
+}
+
+export interface ProjectInfo {
+  path: string;
+  name: string;
+  exists: boolean;
+}
+
+export interface Finding {
+  file: string;
+  reference: string;
+  lib_id: string;
+  kind: 'managed' | 'stale' | 'renamed' | 'unknown_part' | 'atomic' | 'unmanaged';
+  severity: 'error' | 'warning' | 'info';
+  message: string;
+  part_id: string | null;
+  relink_to: string | null;
+}
+
+export interface LintReport {
+  project: string;
+  files: string[];
+  findings: Finding[];
+  parts_used: Record<string, string[]>;
+  counts: Record<string, number>;
+  open_in_kicad: boolean;
+}
+
+export type Usage = Record<string, { project: string; path: string; references: string[] }[]>;
+
 async function request<T>(method: string, url: string, body?: unknown): Promise<T> {
   const res = await fetch(url, {
     method,
@@ -223,6 +268,14 @@ export const api = {
     request<{ lib: string; info: Record<string, unknown> }>('GET', `/api/stock/${kind}/${enc(lib)}/${enc(name)}`),
   partPreview: (input: PartInput) => request<PartPreview>('POST', '/api/parts/preview', input),
   httplibUrl: '/api/kicad/httplib',
+  kicadSetup: () => request<SetupReport>('GET', '/api/kicad/setup'),
+  applyKicadSetup: () => request<{ changes: string[]; report: SetupReport }>('POST', '/api/kicad/setup'),
+  projects: () => request<ProjectInfo[]>('GET', '/api/projects'),
+  addProject: (project: string) => request<ProjectInfo[]>('POST', '/api/projects', { project }),
+  removeProject: (project: string) => request<ProjectInfo[]>('POST', '/api/projects/remove', { project }),
+  lint: (project: string) => request<LintReport>('POST', '/api/lint', { project }),
+  relink: (project: string) => request<{ changes: string[] }>('POST', '/api/relink', { project }),
+  usage: () => request<Usage>('GET', '/api/usage'),
   previewUrl: (source: 'repo' | 'stock', kind: Kind, lib: string, name: string, unit = 1, bust = 0) =>
     `/api/preview/${source}/${kind}/${enc(lib)}/${enc(name)}?unit=${unit}&v=${bust}`,
 };

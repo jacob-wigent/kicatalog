@@ -43,6 +43,22 @@ enum Cmd {
     },
     /// Show what KiCad installation was detected.
     Kicad,
+    /// Check a KiCad project's schematics against the library.
+    Lint {
+        /// Project folder, .kicad_pro or .kicad_sch
+        project: PathBuf,
+        #[arg(long)]
+        library: Option<PathBuf>,
+    },
+    /// Check (and with --apply, fix) KiCad's configuration for KiCatalog.
+    KicadSetup {
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        library: Option<PathBuf>,
+        #[arg(long)]
+        port: Option<u16>,
+    },
 }
 
 fn library_or_settings(arg: Option<PathBuf>, settings: &Settings) -> anyhow::Result<PathBuf> {
@@ -60,7 +76,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Serve { library, port, ui } => {
             let library = library_or_settings(library, &settings)?;
             let port = port.or(settings.port).unwrap_or(DEFAULT_PORT);
-            let state = Arc::new(AppState::new(library.clone(), &settings.kicad, port)?);
+            let state = Arc::new(AppState::new(library.clone(), &settings, port)?);
             if settings.library.as_ref() != Some(&library) {
                 settings.library = Some(library);
                 settings.save().ok();
@@ -108,6 +124,30 @@ fn main() -> anyhow::Result<()> {
             if idx.problems.iter().any(|p| p.severity == kicatalog_core::index::Severity::Error) {
                 bail!("library has errors");
             }
+        }
+        Cmd::Lint { project, library } => {
+            let library = library_or_settings(library, &settings)?;
+            let state = AppState::new(library, &settings, settings.port.unwrap_or(DEFAULT_PORT))?;
+            let report = kicatalog_core::schematic::lint_project(&state.index(), &state.http_nickname(), &project)?;
+            for f in &report.findings {
+                println!("{:?}	{}	{}	{}", f.severity, f.file, f.reference, f.message);
+            }
+            println!("{} schematic file(s); {:?}", report.files.len(), report.counts);
+            if report.findings.iter().any(|f| f.severity == kicatalog_core::index::Severity::Error) {
+                bail!("schematic check found errors");
+            }
+        }
+        Cmd::KicadSetup { apply, library, port } => {
+            let library = library_or_settings(library, &settings)?;
+            let port = port.or(settings.port).unwrap_or(DEFAULT_PORT);
+            let state = AppState::new(library, &settings, port)?;
+            let setup = state.kicad_setup();
+            if apply {
+                for c in setup.apply(&kicatalog_server::settings::backup_dir("kicad-config"))? {
+                    println!("changed: {c}");
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&setup.check()?)?);
         }
         Cmd::Kicad => {
             println!("{}", serde_json::to_string_pretty(&KicadInstall::detect(&settings.kicad))?);

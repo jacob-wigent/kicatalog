@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { api, type FootprintEntry, type Index, type OpResult, type PartEntry, type PartInput, type PartIssue, type PartPreview, type SymbolEntry } from './api';
+  import { api, type FootprintEntry, type Index, type OpResult, type PartEntry, type PartInput, type PartIssue, type PartPreview, type SymbolEntry, type Usage } from './api';
   import Dialog, { type DialogSpec } from './Dialog.svelte';
   import ItemPicker from './ItemPicker.svelte';
   import Preview from './Preview.svelte';
@@ -29,6 +29,13 @@
   let busy = $state(false);
   let sortKey = $state('mpn');
   let sortAsc = $state(true);
+  let usage = $state<Usage>({});
+
+  // Which known KiCad projects use each part (refreshed after every change).
+  $effect(() => {
+    void version;
+    api.usage().then((u) => (usage = u)).catch(() => {});
+  });
 
   let reg = $derived(index.registry);
   let typeKeys = $derived(Object.keys(reg.types));
@@ -348,6 +355,16 @@
         </div>
       </div>
 
+      {#if d.id}
+        <div class="usage muted">
+          Used in:
+          {#each usage[d.id] ?? [] as u (u.path)}
+            <span title={u.path}><b>{u.project}</b> ({u.references.join(', ')})</span>
+          {:else}
+            no known project{Object.keys(usage).length ? '' : ' (add projects under KiCad… → Projects)'}
+          {/each}
+        </div>
+      {/if}
       {#each generalIssues as i (i.message)}<div class="issue {i.severity}">{i.message}</div>{/each}
 
       <div class="form">
@@ -709,6 +726,12 @@
   }
   .issue {
     margin-bottom: 4px;
+  }
+  .usage {
+    margin-bottom: 6px;
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
   }
   .hint {
     font-size: 11px;

@@ -11,6 +11,13 @@ pub struct Settings {
     pub library: Option<PathBuf>,
     pub port: Option<u16>,
     pub kicad: KicadOverrides,
+    /// KiCad's user config folder, if not the platform default (on Windows: %APPDATA%/kicad/10.0).
+    pub kicad_config_dir: Option<PathBuf>,
+    /// Nickname of the HTTP parts library in KiCad (default "KiCatalog"). Placed parts are
+    /// recorded as "<nickname>:<MPN>", so changing it later breaks their links.
+    pub http_nickname: Option<String>,
+    /// KiCad projects whose schematics KiCatalog checks.
+    pub projects: Vec<PathBuf>,
 }
 
 impl Settings {
@@ -32,4 +39,19 @@ impl Settings {
         }
         std::fs::write(path, serde_json::to_string_pretty(self).expect("settings serialise"))
     }
+}
+
+/// KiCatalog's own folders (not KiCad's).
+pub fn app_config_dir() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("kicatalog")
+}
+
+/// A fresh folder for backups of files KiCatalog is about to change outside the repo.
+pub fn backup_dir(what: &str) -> PathBuf {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("kicatalog")
+        .join("backups")
+        .join(format!("{secs}-{what}"))
 }

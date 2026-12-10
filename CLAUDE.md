@@ -215,13 +215,19 @@ chooser but **not** from the Symbol Editor or Footprint Editor, which list hidde
 normally. A hidden flag on a nested `Table` entry also hides every library in that table from
 the chooser. That gives the simplest setup:
 
-- One global entry per table type, `KiCatalog`, of `(type "Table")` and `(hidden)`, pointing
-  to `${KICATALOG}/sym-lib-table` (and the `fp-lib-table` equivalent) in the library repo.
-  The app owns those repo table files and never has to edit the user's global tables beyond
-  that one line. `${KICATALOG}` is defined in KiCad's path settings (`kicad_common.json`,
-  `environment.vars`). The entry must not be `(disabled)`: a disabled table is not loaded,
-  so parts could not resolve their symbols. The existing entries on this machine are
-  disabled.
+- One global entry per table type, named `KiCatalog_Libraries`, of `(type "Table")`,
+  pointing to `${KICATALOG}/sym-lib-table` (or `fp-lib-table`) in the library repo. The
+  symbol entry is `(hidden)`; the footprint entry stays visible, so footprints such as
+  mounting holes can still be placed on a board directly. The app owns the repo table files
+  and only touches the user's global tables to add these entries.
+- `${KICATALOG}` is defined in KiCad's path settings (`kicad_common.json`,
+  `environment.vars`).
+- The entries must not be `(disabled)`: a disabled table is not loaded, so parts could not
+  resolve their symbols. The earlier `KiCatalog` entries on this machine are disabled; the
+  setup replaces them.
+- The HTTP parts library is a third global entry, nicknamed `KiCatalog` by default.
+  Placed parts are recorded as `KiCatalog:<MPN>`, so the nickname must never change after
+  first use.
 - A separate maintenance project is **not needed** for editing, because hidden libraries
   are already editable from any project. A project-level table also **cannot** override a
   global entry with the same nickname: the global one wins, with no warning. A maintenance
@@ -510,8 +516,43 @@ at RC1) on Windows 11. The spike scripts were throwaway and are not kept. Findin
    - Not yet checked against a running KiCad: the records follow everything observed in
      Milestone 0, but the first real use should confirm that the chooser and field
      display look right.
-3. Library table management (the hidden `KiCatalog` Table entry plus the repo tables),
-   placement lint, and handling of part renames in schematics.
+3. Library table management (the hidden `KiCatalog_Libraries` Table entry plus the repo
+   tables), placement lint, and handling of part renames in schematics. Implemented
+   2026-12-10:
+   - **KiCad setup** (UI: KiCad… → KiCad setup; CLI: `kicatalog kicad-setup [--apply]`).
+     It checks, and on request writes:
+     - the `KICATALOG` path variable;
+     - the two `KiCatalog_Libraries` Table entries;
+     - the `KiCatalog` HTTP entry;
+     - `<config dir>/kicatalog/kicatalog.kicad_httplib`.
+
+     It removes duplicate or squatting entries and refuses while any KiCad process runs,
+     because KiCad rewrites `kicad_common.json` on exit. Every changed KiCad file is
+     backed up to `<local data dir>/kicatalog/backups/<time>-kicad-config/` first.
+     `kicad_common.json` is rewritten with key order and number text preserved; on this
+     machine the round trip is byte-identical.
+   - **Schematic check** (UI: KiCad… → Projects; CLI: `kicatalog lint <project>`). It reads
+     every `.kicad_sch` losslessly and classifies each placed symbol as one of:
+     - managed (up to date);
+     - out of date, with the differing fields listed;
+     - renamed (placed under an old MPN; fixable);
+     - unknown part (deleted from the library);
+     - atomic placed directly;
+     - not a KiCatalog part (power symbols and flags are ignored).
+
+     Parts are recognised by the hidden `KiCatalog_Part` field, falling back to the
+     nickname and MPN.
+   - **Relink.** It rewrites the instance `lib_id`, the cached symbol's name and its unit
+     sub-symbol names, and nothing else (a test checks this on a KiCad-saved schematic).
+     It refuses while KiCad has the project open (`~*.lck` files) and backs up each file
+     first. Afterwards, Tools → Update Symbols from Library in KiCad refreshes the fields.
+   - **Known projects** live in the app settings. Each part shows which projects and
+     references use it.
+   - Not yet done: applying the setup to the real KiCad config. It needs the app pointed
+     at the real library repo first, because the dev server currently runs on a scratch
+     library, so applying now would point `KICATALOG` there. Also: a first real
+     place-and-update round trip in KiCad, and warning about schematic usage before
+     deleting an atomic.
 4. Optional distributor lookups.
 
 ## Working conventions

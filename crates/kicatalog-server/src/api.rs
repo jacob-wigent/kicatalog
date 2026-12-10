@@ -29,6 +29,12 @@ pub fn router(state: Arc<AppState>, ui_dir: Option<PathBuf>) -> Router {
         .route("/api/preview/{source}/{kind}/{lib}/{name}", get(preview))
         .route("/api/parts/preview", post(part_preview))
         .route("/api/kicad/httplib", get(httplib_file))
+        .route("/api/kicad/setup", get(kicad_setup_check).post(kicad_setup_apply))
+        .route("/api/projects", get(projects_list).post(projects_add))
+        .route("/api/projects/remove", post(projects_remove))
+        .route("/api/lint", post(lint))
+        .route("/api/relink", post(relink))
+        .route("/api/usage", get(usage))
         // KiCad HTTP library API (never answers list requests with an error).
         .route("/kicad/v1", get(kicad_root))
         .route("/kicad/v1/", get(kicad_root))
@@ -414,4 +420,117 @@ async fn kicad_part(State(s): St, Path(file): Path<String>) -> Response {
         Some(v) => Json(v).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({ "error": "unknown part" }))).into_response(),
     }
+}
+
+// ---------------------------------------------------------------- KiCad setup (Milestone 3)
+
+async fn kicad_setup_check(State(s): St) -> ApiResult<Json<Value>> {
+    let report = blocking(move || s.kicad_setup().check()).await?;
+    Ok(Json(json!(report)))
+}
+
+async fn kicad_setup_apply(State(s): St) -> ApiResult<Json<Value>> {
+    let _guard = s.op_lock.lock().await;
+    let st = s.clone();
+    let (changes, report) = blocking(move || {
+        let setup = st.kicad_setup();
+        let changes = setup.apply(&crate::settings::backup_dir("kicad-config"))?;
+        Ok((changes, setup.check()?))
+    })
+    .await?;
+    Ok(Json(json!({ "changes": changes, "report": report })))
+}
+
+// ---------------------------------------------------------------- projects and schematic checks
+
+#[derive(Deserialize)]
+struct ProjectBody {
+    project: PathBuf,
+}
+
+fn project_list(s: &AppState) -> Value {
+    let st = s.settings.read().expect("settings lock");
+    Value::Array(
+        st.projects
+            .iter()
+            .map(|p| {
+                let name = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                json!({ "path": p, "name": name, "exists": p.exists() })
+            })
+            .collect(),
+    )
+}
+
+async fn projects_list(State(s): St) -> Json<Value> {
+    Json(project_list(&s))
+}
+
+async fn projects_add(State(s): St, Json(b): Json<ProjectBody>) -> ApiResult<Json<Value>> {
+    let dir = kicatalog_core::schematic::project_dir(&b.project)?;
+    let has_kicad = fsutil::list_dir(&dir)?.iter().any(|p| {
+        let n = fsutil::file_name(p);
+        n.ends_with(".kicad_pro") || n.ends_with(".kicad_sch")
+    });
+    if !has_kicad {
+        return Err(ApiError(Error::Invalid(format!("{} contains no KiCad project or schematic", dir.display()))));
+    }
+    {
+        let mut st = s.settings.write().expect("settings lock");
+        if !st.projects.iter().any(|p| p == &b.project) {
+            st.projects.push(b.project.clone());
+            st.save()
+                .map_err(|e| ApiError(Error::Io { path: crate::Settings::path().unwrap_or_default(), source: e }))?;
+        }
+    }
+    Ok(Json(project_list(&s)))
+}
+
+async fn projects_remove(State(s): St, Json(b): Json<ProjectBody>) -> ApiResult<Json<Value>> {
+    {
+        let mut st = s.settings.write().expect("settings lock");
+        st.projects.retain(|p| p != &b.project);
+        st.save().map_err(|e| ApiError(Error::Io { path: crate::Settings::path().unwrap_or_default(), source: e }))?;
+    }
+    Ok(Json(project_list(&s)))
+}
+
+async fn lint(State(s): St, Json(b): Json<ProjectBody>) -> ApiResult<Json<Value>> {
+    let report =
+        blocking(move || kicatalog_core::schematic::lint_project(&s.index(), &s.http_nickname(), &b.project)).await?;
+    Ok(Json(json!(report)))
+}
+
+async fn relink(State(s): St, Json(b): Json<ProjectBody>) -> ApiResult<Json<Value>> {
+    let _guard = s.op_lock.lock().await;
+    let st = s.clone();
+    let changes = blocking(move || {
+        kicatalog_core::schematic::relink_project(
+            &st.index(),
+            &st.http_nickname(),
+            &b.project,
+            &crate::settings::backup_dir("schematics"),
+        )
+    })
+    .await?;
+    Ok(Json(json!({ "changes": changes })))
+}
+
+/// Which known projects use each part: part id -> [{project, references}].
+async fn usage(State(s): St) -> ApiResult<Json<Value>> {
+    let map = blocking(move || {
+        let projects = s.settings.read().expect("settings lock").projects.clone();
+        let idx = s.index();
+        let nick = s.http_nickname();
+        let mut out: std::collections::BTreeMap<String, Vec<Value>> = std::collections::BTreeMap::new();
+        for p in projects {
+            let Ok(report) = kicatalog_core::schematic::lint_project(&idx, &nick, &p) else { continue };
+            let name = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            for (id, refs) in report.parts_used {
+                out.entry(id).or_default().push(json!({ "project": name, "path": p, "references": refs }));
+            }
+        }
+        Ok(out)
+    })
+    .await?;
+    Ok(Json(json!(map)))
 }

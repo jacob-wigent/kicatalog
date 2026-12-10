@@ -508,3 +508,160 @@ fn hand_edited_part_files_are_checked() {
     );
     assert!(w.index.problems.iter().any(|p| p.part.as_deref() == Some(entry.part.id.as_str())));
 }
+
+// ---------------------------------------------------------------- Milestone 3
+
+use kicatalog_core::kicad_config::{KicadSetup, Status};
+use kicatalog_core::schematic::{self, FindingKind};
+
+/// The Milestone 0 schematic (saved by KiCad 10.0.8), retargeted at this world's parts:
+/// p1 -> an existing part, p2 -> a part renamed since placement, others unknown.
+fn m0_project(w: &World, p1: &str, p2: &str) -> PathBuf {
+    let src =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/m0_design.kicad_sch")).unwrap();
+    let text = src
+        .replace("M0_HTTP:", "KiCatalog:")
+        .replace("\"KiCatalog_ID\"", "\"KiCatalog_Part\"")
+        .replace("\"kc-p1\"", &format!("\"{p1}\""))
+        .replace("\"kc-p2\"", &format!("\"{p2}\""));
+    let dir = w.repo.root().parent().unwrap().join("project");
+    write(&dir.join("design.kicad_sch"), &text);
+    write(&dir.join("design.kicad_pro"), "{}\n");
+    dir
+}
+
+#[test]
+fn schematic_lint_classifies_placed_symbols() {
+    let mut w = World::with_imports();
+    w.run(|cx, _| ops::create_library(cx, Kind::Symbol, "M0_Visible"));
+    let a = resistor_input(&w, "RC0603FR-0710KL", "10k");
+    w.run(|cx, _| ops::save_part(cx, &a));
+    let b = resistor_input(&w, "ERJ-3EKF1001V-NEW", "1k");
+    w.run(|cx, _| ops::save_part(cx, &b));
+    let id_a = w.index.part_by_mpn("RC0603FR-0710KL").unwrap().part.id.clone();
+    let id_b = w.index.part_by_mpn("ERJ-3EKF1001V-NEW").unwrap().part.id.clone();
+    let project = m0_project(&w, &id_a, &id_b);
+
+    let report = schematic::lint_project(&w.index, "KiCatalog", &project.join("design.kicad_pro")).unwrap();
+    let kinds = |k: FindingKind| report.findings.iter().filter(|f| f.kind == k).count();
+    assert_eq!(kinds(FindingKind::Renamed), 1, "{:#?}", report.findings);
+    assert_eq!(kinds(FindingKind::Stale), 1, "placed RC0603 still has the M0 footprint");
+    assert_eq!(kinds(FindingKind::UnknownPart), 3, "kc-p3, kc-p6, kc-p7 are not in this library");
+    assert_eq!(kinds(FindingKind::Atomic), 2, "two unannotated M0_Visible:C_M0V placed directly");
+    assert_eq!(kinds(FindingKind::Unmanaged), 0);
+    let renamed = report.findings.iter().find(|f| f.kind == FindingKind::Renamed).unwrap();
+    assert_eq!(renamed.lib_id, "KiCatalog:ERJ-3EKF1001V");
+    assert_eq!(renamed.relink_to.as_deref(), Some("KiCatalog:ERJ-3EKF1001V-NEW"));
+    let stale = report.findings.iter().find(|f| f.kind == FindingKind::Stale).unwrap();
+    assert!(stale.message.contains("Footprint"), "{}", stale.message);
+    assert!(report.parts_used.contains_key(&id_a) && report.parts_used.contains_key(&id_b));
+    assert!(!report.open_in_kicad);
+}
+
+#[test]
+fn relink_rewrites_only_the_renamed_part() {
+    let mut w = World::with_imports();
+    let a = resistor_input(&w, "RC0603FR-0710KL", "10k");
+    w.run(|cx, _| ops::save_part(cx, &a));
+    let b = resistor_input(&w, "ERJ-3EKF1001V-NEW", "1k");
+    w.run(|cx, _| ops::save_part(cx, &b));
+    let id_a = w.index.part_by_mpn("RC0603FR-0710KL").unwrap().part.id.clone();
+    let id_b = w.index.part_by_mpn("ERJ-3EKF1001V-NEW").unwrap().part.id.clone();
+    let project = m0_project(&w, &id_a, &id_b);
+    let sch = project.join("design.kicad_sch");
+    let before = std::fs::read_to_string(&sch).unwrap();
+    // Backups live outside the project (the app uses its own data folder).
+    let backups = project.parent().unwrap().join("relink-backups");
+
+    // Refused while KiCad has the project open.
+    write(&project.join("~design.kicad_pro.lck"), "");
+    assert!(schematic::relink_project(&w.index, "KiCatalog", &project, &backups).is_err());
+    std::fs::remove_file(project.join("~design.kicad_pro.lck")).unwrap();
+
+    let changes = schematic::relink_project(&w.index, "KiCatalog", &project, &backups).unwrap();
+    assert_eq!(changes, vec!["design.kicad_sch: KiCatalog:ERJ-3EKF1001V -> KiCatalog:ERJ-3EKF1001V-NEW"]);
+    let after = std::fs::read_to_string(&sch).unwrap();
+    let changed: Vec<(&str, &str)> = before.lines().zip(after.lines()).filter(|(x, y)| x != y).collect();
+    assert_eq!(before.lines().count(), after.lines().count());
+    assert_eq!(changed.len(), 4, "cache name, 2 unit names, 1 lib_id: {changed:#?}");
+    assert!(after.contains("(lib_id \"KiCatalog:ERJ-3EKF1001V-NEW\")"));
+    assert!(after.contains("(symbol \"ERJ-3EKF1001V-NEW_1_1\""));
+    assert!(!after.contains("\"KiCatalog:ERJ-3EKF1001V\""));
+    assert!(after.contains("\r\n"), "CRLF line endings kept");
+    assert_eq!(std::fs::read_to_string(backups.join("design.kicad_sch")).unwrap(), before);
+    let report = schematic::lint_project(&w.index, "KiCatalog", &project).unwrap();
+    assert!(report.findings.iter().all(|f| f.kind != FindingKind::Renamed));
+}
+
+/// A fake KiCad 10 config folder shaped like the user's (old disabled KiCatalog entries).
+fn fake_kicad_config(dir: &Path) {
+    write(
+        &dir.join("kicad_common.json"),
+        "{\n  \"environment\": {\n    \"vars\": null\n  },\n  \"graphics\": {\n    \"scale\": 1.0,\n    \"tiny\": 1e-05\n  },\n  \"zeta\": [\n    1,\n    2\n  ]\n}\n",
+    );
+    write(
+        &dir.join("sym-lib-table"),
+        "(sym_lib_table\r\n\t(version 7)\r\n\t(lib (name \"KiCad\") (type \"Table\") (uri \"C:/KiCad/template/sym-lib-table\") (options \"\") (descr \"KiCad Default Libraries\"))\r\n\t(lib (name \"KiCatalog\") (type \"Table\") (uri \"${KICATALOG}/sym-lib-table\") (options \"\") (descr \"old\") (disabled) (hidden))\r\n)\r\n",
+    );
+    write(
+        &dir.join("fp-lib-table"),
+        "(fp_lib_table\r\n\t(version 7)\r\n\t(lib (name \"KiCad\") (type \"Table\") (uri \"C:/KiCad/template/fp-lib-table\") (options \"\") (descr \"KiCad Default Libraries\"))\r\n\t(lib (name \"KiCatalog\") (type \"Table\") (uri \"${KICATALOG}/fp-lib-table\") (options \"\") (descr \"old\") (disabled))\r\n)\r\n",
+    );
+}
+
+#[test]
+fn kicad_setup_checks_and_applies() {
+    let w = World::new();
+    let cfg = w.repo.root().parent().unwrap().join("kicad-config");
+    fake_kicad_config(&cfg);
+    let setup = KicadSetup {
+        config_dir: Some(cfg.clone()),
+        repo_root: w.repo.root().to_path_buf(),
+        httplib_path: cfg.parent().unwrap().join("kicatalog/kicatalog.kicad_httplib"),
+        port: 7766,
+        http_nickname: "KiCatalog".into(),
+        skip_running_check: true,
+    };
+    let report = setup.check().unwrap();
+    let status = |k: &str| report.items.iter().find(|i| i.key == k).unwrap().status.clone();
+    assert_eq!(status("httplib_file"), Status::Missing);
+    assert_eq!(status("path_var"), Status::Missing);
+    assert_eq!(status("sym_table_entry"), Status::Missing);
+    assert_eq!(status("http_entry"), Status::Differs, "an old Table entry squats on the nickname");
+    // One per table: the old symbol entry squats on the HTTP nickname, the old footprint
+    // entry duplicates KiCatalog_Libraries.
+    assert_eq!(report.removals.len(), 2, "{:?}", report.removals);
+    assert!(report.notes.is_empty(), "json round-trips exactly: {:?}", report.notes);
+    assert!(!report.all_ok);
+
+    let backups = cfg.parent().unwrap().join("backups");
+    let changes = setup.apply(&backups).unwrap();
+    assert!(changes.iter().any(|c| c.contains("removed KiCatalog")), "{changes:?}");
+    let report = setup.check().unwrap();
+    assert!(report.all_ok, "{:#?}", report);
+
+    let sym = std::fs::read_to_string(cfg.join("sym-lib-table")).unwrap();
+    assert!(
+        sym.contains("\t(lib (name \"KiCad\") (type \"Table\") (uri \"C:/KiCad/template/sym-lib-table\")"),
+        "{sym}"
+    );
+    assert!(sym.contains("(lib (name \"KiCatalog_Libraries\") (type \"Table\") (uri \"${KICATALOG}/sym-lib-table\") (options \"\") (descr \"KiCatalog atomic libraries (managed by KiCatalog)\") (hidden))"), "{sym}");
+    assert!(sym.contains("(lib (name \"KiCatalog\") (type \"HTTP\")"), "{sym}");
+    assert!(!sym.contains("(disabled)") && sym.contains("\r\n"), "{sym}");
+    let fp = std::fs::read_to_string(cfg.join("fp-lib-table")).unwrap();
+    assert!(
+        fp.contains("(name \"KiCatalog_Libraries\")")
+            && !fp.contains("(name \"KiCatalog\")")
+            && !fp.contains("(hidden)"),
+        "{fp}"
+    );
+    let common = std::fs::read_to_string(cfg.join("kicad_common.json")).unwrap();
+    assert!(common.contains("\"tiny\": 1e-05"), "numbers keep their text: {common}");
+    assert!(common.find("\"environment\"").unwrap() < common.find("\"zeta\"").unwrap(), "key order kept");
+    assert!(
+        common
+            .contains(&format!("\"KICATALOG\": {}", serde_json::to_string(&w.repo.root().to_string_lossy()).unwrap()))
+    );
+    assert!(backups.join("kicad_common.json").is_file() && backups.join("sym-lib-table").is_file());
+    assert!(setup.apply(&backups).unwrap().is_empty(), "second apply changes nothing");
+}

@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use kicatalog_core::git::Git;
-use kicatalog_core::kicad::{KicadInstall, KicadOverrides};
+use kicatalog_core::kicad::KicadInstall;
+use kicatalog_core::kicad_config::{self, DEFAULT_HTTP_NICKNAME, KicadSetup};
 use kicatalog_core::preview::Previewer;
 use kicatalog_core::stock::{Stock, StockItem};
 use kicatalog_core::{Index, Kind, LibraryRepo};
@@ -31,12 +32,13 @@ pub struct AppState {
     pub op_lock: tokio::sync::Mutex<()>,
     /// Port the server listens on (written into the .kicad_httplib file).
     pub port: u16,
+    pub settings: RwLock<Settings>,
 }
 
 impl AppState {
-    pub fn new(library: PathBuf, overrides: &KicadOverrides, port: u16) -> kicatalog_core::Result<AppState> {
+    pub fn new(library: PathBuf, settings: &Settings, port: u16) -> kicatalog_core::Result<AppState> {
         let repo = LibraryRepo::open(library)?;
-        let install = KicadInstall::detect(overrides);
+        let install = KicadInstall::detect(&settings.kicad);
         let stock = Stock::from_install(&install);
         let previewer = Previewer::new(&install, Previewer::default_cache_dir()).ok();
         let index = Index::build(&repo, stock.model_dir.as_deref())?;
@@ -50,7 +52,29 @@ impl AppState {
             stock_catalog: RwLock::new(HashMap::new()),
             op_lock: tokio::sync::Mutex::new(()),
             port,
+            settings: RwLock::new(settings.clone()),
         })
+    }
+
+    pub fn http_nickname(&self) -> String {
+        self.settings
+            .read()
+            .expect("settings lock")
+            .http_nickname
+            .clone()
+            .unwrap_or_else(|| DEFAULT_HTTP_NICKNAME.to_string())
+    }
+
+    pub fn kicad_setup(&self) -> KicadSetup {
+        let st = self.settings.read().expect("settings lock");
+        KicadSetup {
+            config_dir: st.kicad_config_dir.clone().or_else(kicad_config::default_config_dir),
+            repo_root: self.repo.root().to_path_buf(),
+            httplib_path: settings::app_config_dir().join("kicatalog.kicad_httplib"),
+            port: self.port,
+            http_nickname: self.http_nickname(),
+            skip_running_check: false,
+        }
     }
 
     pub fn index(&self) -> Arc<Index> {

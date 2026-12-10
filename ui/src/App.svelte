@@ -3,6 +3,7 @@
   import { api, type FootprintEntry, type Index, type Kind, type LibraryEntry, type OpResult, type Problem, type Status, type SymbolEntry } from './lib/api';
   import Dialog, { type DialogSpec } from './lib/Dialog.svelte';
   import ImportDialog from './lib/ImportDialog.svelte';
+  import KicadPanel from './lib/KicadPanel.svelte';
   import PartsView from './lib/PartsView.svelte';
   import Preview from './lib/Preview.svelte';
 
@@ -37,6 +38,7 @@
   let loadError = $state('');
   let mode = $state<'parts' | 'library'>('parts');
   let partId = $state<string | null>(null);
+  let showKicad = $state(false);
 
   async function reload() {
     try {
@@ -50,7 +52,9 @@
   // Deep links: #part/<id>, #symbol/<lib>/<name> or #footprint/<lib> select that item.
   function fromHash() {
     const [k, lib, name] = location.hash.slice(1).split('/').map(decodeURIComponent);
-    if (k === 'part' && lib) {
+    if (k === 'kicad') {
+      showKicad = true;
+    } else if (k === 'part' && lib) {
       mode = 'parts';
       partId = lib;
     } else if ((k === 'symbol' || k === 'footprint') && lib) {
@@ -324,6 +328,7 @@
       {#if problemCounts.info}<span class="muted">{problemCounts.info} notes</span>{/if}
       {#if !index.problems.length}<span class="good">OK</span>{/if}
     </button>
+    <button onclick={() => (showKicad = true)} title="Set up KiCad and check project schematics">KiCad…</button>
     <button onclick={rescan}>Rescan</button>
     <button class="primary" onclick={() => (importing = true)}>Import from KiCad…</button>
   </header>
@@ -545,6 +550,16 @@
 {#if dialog}
   <Dialog spec={dialog} onclose={() => (dialog = null)} />
 {/if}
+{#if showKicad}
+  <KicadPanel
+    {toast}
+    onclose={() => (showKicad = false)}
+    onopenpart={(id) => {
+      showKicad = false;
+      showPart(id);
+    }}
+  />
+{/if}
 {#if importing}
   <ImportDialog
     initialKind={kind}
@@ -569,8 +584,10 @@
   .app > :global(*) {
     flex: none;
   }
-  .app > .panes {
+  /* Both the library panes and the parts view's panes stretch to fill the window. */
+  .app > :global(.panes) {
     flex: 1;
+    min-height: 0;
   }
   .top {
     display: flex;

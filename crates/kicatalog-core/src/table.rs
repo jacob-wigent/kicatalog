@@ -92,6 +92,39 @@ impl LibTable {
         true
     }
 
+    /// Create or replace an entry with exactly these settings (never disabled). Returns
+    /// true if the table changed.
+    pub fn put(&mut self, name: &str, lib_type: &str, uri: &str, descr: &str, hidden: bool) -> bool {
+        let want = TableEntry {
+            name: name.into(),
+            lib_type: lib_type.into(),
+            uri: uri.into(),
+            descr: descr.into(),
+            hidden,
+            disabled: false,
+        };
+        if self.get(name).is_some_and(|e| e == want) {
+            return false;
+        }
+        let mut lib = List::new("lib")
+            .with_list(List::new("name").with_atom(Atom::string(name)))
+            .with_list(List::new("type").with_atom(Atom::string(lib_type)))
+            .with_list(List::new("uri").with_atom(Atom::string(uri)))
+            .with_list(List::new("options").with_atom(Atom::string("")))
+            .with_list(List::new("descr").with_atom(Atom::string(descr)));
+        if hidden {
+            lib = lib.with_list(List::new("hidden"));
+        }
+        match self.position(name) {
+            Some(pos) => {
+                self.doc.root.remove(pos);
+                self.doc.root.insert_list(pos, lib, Layout::Inline);
+            }
+            None => self.doc.root.push_list(lib, Layout::Inline),
+        }
+        true
+    }
+
     pub fn remove(&mut self, name: &str) -> bool {
         match self.position(name) {
             Some(pos) => {
