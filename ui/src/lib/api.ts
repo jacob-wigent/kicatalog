@@ -241,6 +241,30 @@ export interface LintReport {
   open_in_kicad: boolean;
 }
 
+export type ConnectionState = 'connected' | 'restart_needed' | 'bad_token' | 'not_loaded' | 'idle' | 'kicad_not_running';
+
+export interface KicadRequest {
+  at: number;
+  path: string;
+  user_agent: string;
+  token_ok: boolean;
+  items: number | null;
+  fallback: boolean;
+}
+
+export interface KicadConnection {
+  state: ConnectionState;
+  message: string;
+  server_started: number;
+  now: number;
+  kicad_running: string[];
+  kicad_version: string | null;
+  last_request_at: number | null;
+  categories_loaded_at: number | null;
+  restart_needed: boolean;
+  requests: KicadRequest[];
+}
+
 export type Usage = Record<string, { project: string; path: string; references: string[] }[]>;
 
 async function request<T>(method: string, url: string, body?: unknown): Promise<T> {
@@ -269,6 +293,7 @@ export const api = {
   partPreview: (input: PartInput) => request<PartPreview>('POST', '/api/parts/preview', input),
   httplibUrl: '/api/kicad/httplib',
   kicadSetup: () => request<SetupReport>('GET', '/api/kicad/setup'),
+  kicadConnection: () => request<KicadConnection>('GET', '/api/kicad/connection'),
   applyKicadSetup: () => request<{ changes: string[]; report: SetupReport }>('POST', '/api/kicad/setup'),
   projects: () => request<ProjectInfo[]>('GET', '/api/projects'),
   addProject: (project: string) => request<ProjectInfo[]>('POST', '/api/projects', { project }),

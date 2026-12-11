@@ -70,7 +70,11 @@ does not break parts.
   asks for single parts. Fields come from `kicad-export.toml`. A hidden `KiCatalog_Part`
   field carries the part id.
 - These endpoints **never return an error status**, because KiCad 10.0.8 can crash on one.
-  Parts with errors are just left out.
+  Parts with errors are just left out. If building a response fails, the last good response
+  is served instead.
+- **Connection** ("KiCad…" → Connection) logs every request KiCad makes and turns it into a
+  plain-language state: connected, needs a restart (categories changed since KiCad loaded
+  them), wrong token, not loaded yet, idle, or not running.
 
 ### 4. KiCad setup ("KiCad…" → KiCad setup, or `kicatalog kicad-setup [--apply]`)
 Checks and writes KiCad's global config:

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, type LintReport, type ProjectInfo, type SetupReport } from './api';
+  import { api, type KicadConnection, type LintReport, type ProjectInfo, type SetupReport } from './api';
 
   let {
     onclose,
@@ -12,7 +12,26 @@
     toast: (text: string, tone?: 'ok' | 'warn' | 'error') => void;
   } = $props();
 
-  let tab = $state<'setup' | 'projects'>('setup');
+  let tab = $state<'connection' | 'setup' | 'projects'>('connection');
+  let connection = $state<KicadConnection | null>(null);
+
+  async function loadConnection() {
+    try {
+      connection = await api.kicadConnection();
+    } catch {
+      connection = null;
+    }
+  }
+
+  // Seconds-ago text for a unix time, relative to the server's clock.
+  function ago(t: number | null): string {
+    if (t === null || !connection) return 'never';
+    const s = Math.max(0, connection.now - t);
+    if (s < 60) return `${s} s ago`;
+    if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+    return new Date(t * 1000).toLocaleString();
+  }
+  const clock = (t: number) => new Date(t * 1000).toLocaleTimeString();
   let setup = $state<SetupReport | null>(null);
   let setupError = $state('');
   let applied = $state<string[]>([]);
@@ -96,6 +115,9 @@
   onMount(() => {
     check();
     loadProjects();
+    loadConnection();
+    const timer = setInterval(loadConnection, 5000);
+    return () => clearInterval(timer);
   });
 
   const statusLabel = { ok: 'OK', missing: 'Missing', differs: 'Needs change' } as const;
@@ -116,6 +138,7 @@
     <header>
       <h2>KiCad</h2>
       <div class="tabs">
+        <button class:active={tab === 'connection'} onclick={() => (tab = 'connection')}>Connection</button>
         <button class:active={tab === 'setup'} onclick={() => (tab = 'setup')}>KiCad setup</button>
         <button class:active={tab === 'projects'} onclick={() => (tab = 'projects')}>Projects &amp; schematic check</button>
       </div>
@@ -123,7 +146,48 @@
       <button onclick={onclose}>Close</button>
     </header>
 
-    {#if tab === 'setup'}
+    {#if tab === 'connection'}
+      <div class="body">
+        {#if connection}
+          <p class="state {connection.state}">{connection.message}</p>
+          <table>
+            <tbody>
+              <tr><td>KiCad</td><td>{connection.kicad_version ? `KiCad ${connection.kicad_version}` : connection.kicad_running.length ? 'running' : 'not running'}</td></tr>
+              <tr><td>Last request from KiCad</td><td>{ago(connection.last_request_at)}</td></tr>
+              <tr><td>Part categories loaded</td><td>{ago(connection.categories_loaded_at)}</td></tr>
+            </tbody>
+          </table>
+          <details>
+            <summary>Request log ({connection.requests.length})</summary>
+            <p class="muted">
+              KiCatalog server started {clock(connection.server_started)}. KiCad reads the category list only when it loads the library,
+              then polls each category's part list.
+            </p>
+            <table class="log">
+              <thead><tr><th>Time</th><th>Request</th><th>Entries</th><th>Client</th><th></th></tr></thead>
+              <tbody>
+                {#each connection.requests as r, i (i)}
+                  <tr>
+                    <td class="mono">{clock(r.at)}</td>
+                    <td class="mono">/{r.path}</td>
+                    <td>{r.items ?? ''}</td>
+                    <td class="muted">{r.user_agent || '?'}</td>
+                    <td>
+                      {#if !r.token_ok}<span class="chip differs">wrong token</span>{/if}
+                      {#if r.fallback}<span class="chip differs">served last good data</span>{/if}
+                    </td>
+                  </tr>
+                {:else}
+                  <tr><td colspan="5" class="muted">No requests from KiCad since KiCatalog started.</td></tr>
+                {/each}
+              </tbody>
+            </table>
+          </details>
+        {:else}
+          <p class="muted">Loading…</p>
+        {/if}
+      </div>
+    {:else if tab === 'setup'}
       <div class="body">
         <p class="muted">
           KiCatalog registers itself in KiCad's <b>global</b> library tables: your atomic libraries as one hidden entry (editable
@@ -262,6 +326,29 @@
   h2 {
     font-size: 13px;
     margin: 0;
+  }
+  .state {
+    font-weight: 600;
+    padding: 6px 10px;
+    border-radius: 4px;
+    background: var(--hover);
+  }
+  .state.connected {
+    color: var(--good, #2a7);
+  }
+  .state.restart_needed,
+  .state.bad_token,
+  .state.not_loaded {
+    color: var(--warn, #b80);
+  }
+  .log td {
+    white-space: nowrap;
+  }
+  details {
+    margin-top: 12px;
+  }
+  summary {
+    cursor: pointer;
   }
   h4 {
     margin: 12px 0 4px;

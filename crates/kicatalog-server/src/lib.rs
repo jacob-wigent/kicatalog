@@ -3,6 +3,7 @@
 
 mod api;
 pub mod settings;
+pub mod telemetry;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -33,6 +34,8 @@ pub struct AppState {
     /// Port the server listens on (written into the .kicad_httplib file).
     pub port: u16,
     pub settings: RwLock<Settings>,
+    /// KiCad requests and the last good KiCad responses.
+    pub telemetry: telemetry::Telemetry,
 }
 
 impl AppState {
@@ -53,6 +56,7 @@ impl AppState {
             op_lock: tokio::sync::Mutex::new(()),
             port,
             settings: RwLock::new(settings.clone()),
+            telemetry: telemetry::Telemetry::default(),
         })
     }
 
@@ -77,13 +81,15 @@ impl AppState {
         }
     }
 
+    /// The current index. A panic elsewhere never makes this unavailable (a poisoned lock is
+    /// still read), because the KiCad endpoints must keep answering.
     pub fn index(&self) -> Arc<Index> {
-        self.index.read().expect("index lock").clone()
+        self.index.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn rebuild_index(&self) -> kicatalog_core::Result<Arc<Index>> {
         let idx = Arc::new(Index::build(&self.repo, self.stock.model_dir.as_deref())?);
-        *self.index.write().expect("index lock") = idx.clone();
+        *self.index.write().unwrap_or_else(|e| e.into_inner()) = idx.clone();
         Ok(idx)
     }
 }

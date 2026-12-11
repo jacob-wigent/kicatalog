@@ -257,8 +257,18 @@ library and the GUI's own endpoints. The GUI is a client of that API, so it work
 a browser tab or inside a desktop window. This keeps the core headless and testable, and the
 shell replaceable.
 
-**UI style.** Minimal and dense, in the spirit of KiCad's own UI: panels, a tree on the
-left, preview in the middle, properties on the right, little decoration.
+**UI style** (revised 2026-12-11). In the spirit of KiCad's own UI: a sidebar of views, a
+tree or list on the left, preview in the middle, properties on the right. Comfortable
+padding and full labels are fine; the rule is **don't show what the user doesn't need at a
+glance** (port, paths, tokens). Those live in the KiCad view and in Settings. The status
+bar shows only things that need attention, in plain words ("Connected to KiCad", "KiCad
+needs a restart", "3 changes not committed").
+- Right-click context menus on most things.
+- A native menu bar (File, Edit, View, Library, Part, KiCad, Git, Help) with real content
+  and shortcuts.
+- A command palette (Ctrl+K) as an experiment.
+
+  Menus, context menus and the palette all read one command registry.
 
 **Standalone desktop app required.** The end product is an installed desktop application,
 not a website opened in a browser. A browser tab is acceptable only as a development
@@ -356,9 +366,13 @@ running, so the app must keep running after its window is closed:
 
 - Run as a tray (Windows notification area, macOS menu bar, Linux system tray) process.
   Closing the window hides it; quitting is an explicit tray menu action.
-- Tray menu: open the GUI, server status (running, port, errors), launch the maintenance
-  KiCad project, pull and push, quit.
-- Optional start at login on each platform, off by default and togglable in settings.
+- Tray menu: open the window, New part…, status in plain words, open KiCad, commit, push
+  and pull, quit. A global hotkey for New part is optional and off by default.
+- Start at login on each platform, **on by default** (decision, 2026-12-11), because KiCad
+  only loads the HTTP library at startup. It can be turned off in settings.
+- The UI must stay a plain client of `/api` that also runs in a browser tab. Anything
+  Tauri-specific goes behind a small adapter with browser fallbacks, so the shell doesn't
+  lock the UI in.
 - Single instance: starting a second copy focuses the existing one.
 - Fixed, configurable localhost port, bound to 127.0.0.1 only, so the `.kicad_httplib`
   file stays valid across restarts.
@@ -385,10 +399,40 @@ Features:
 - Import symbols or footprints from KiCad's stock libraries (one or many at a time), along
   with their 3D models and corrected paths.
 - Health checks: missing models, duplicate names, broken references in either direction.
-- Optional lookup from an MPN against Mouser (Search API, key by request) or Digi-Key
-  (Product Information API v4, OAuth2) to fill manufacturer, description, datasheet, and
-  package. Check each service's terms before caching data. Keys live in environment
-  variables, never in the repo.
+- **Distributor lookup is the main way to create a part** (decision, 2026-12-11; about 90%
+  of new parts come from a distributor page). New part takes an MPN or a distributor URL
+  and fills in manufacturer, description, datasheet, package and parameters through the
+  alias map.
+  - **Digi-Key first** (Product Information API v4, OAuth2 client credentials); Mouser
+    later. No credentials exist yet, so the app guides the user through setting them up.
+  - Credentials live in the OS credential store, never in the repo or `settings.json`.
+  - Check each service's terms before caching data.
+- **Import of downloaded, already vetted files** (`.kicad_sym`, `.kicad_symdir`,
+  `.kicad_mod`, `.pretty`, `.step`/`.wrl`, and zips of these). Imports are normalised
+  (names, ids, bound models) and go through the same checks as stock imports. No
+  integration with external symbol providers (SnapEDA and the like), by choice.
+- **Stock libraries without a local install** (planned). Use the installed KiCad libraries
+  when present. Otherwise download a snapshot of KiCad's GitLab repos (`kicad-symbols`,
+  `kicad-footprints`, tagged per release) into the cache, and fetch 3D models one at a
+  time from `kicad-packages3D`. That repo is far too large to download whole: the
+  installed `3dmodels` folder alone is 3.2 GB.
+- **Part lifecycle** (planned):
+  - `draft`, `released` or `obsolete`, and every state can be placed;
+  - the schematic check warns about draft, obsolete and out-of-date parts;
+  - a released part changes only through Revise, which raises its revision number and
+    asks for a note.
+- **Grouped categories** (planned). A part type can have a path such as `IC/Logic`. The app
+  shows it as folders, and KiCad gets the flat name "IC - Logic".
+- **Generic parts are postponed** (2026-12-11; the inventory system handles them). Keep
+  "part name" (the KiCad chooser entry and `lib_id` key) separate from "MPN" in code, so
+  they can come back without changing the file format. BOM export happens from KiCad.
+- **Curation** (planned, see `docs/plan.md`):
+  - conventions with rule levels (off, note, warning, error);
+  - a Relaxed or Strict profile;
+  - KLC as the first preset;
+  - waivers stored in the repo and manageable from the Health view;
+  - generators (such as an E-series generator) produce parameter sets only, and names and
+    text always come from the same template and convention pipeline.
 
 Drawing symbols and footprints stays in KiCad's own editors.
 
@@ -396,17 +440,38 @@ Drawing symbols and footprints stays in KiCad's own editors.
 
 - The app calls the `git` command and relies on the machine's existing credentials, so
   private repos work without the app handling passwords.
-- It auto-commits locally after each user action with a descriptive message, which gives
-  undo. Changes made outside the app are not committed automatically (see Operations
-  above). It shows status (clean, dirty, ahead, behind) and offers Pull and Push buttons.
-  A deeper, Altium-like interface is planned in `docs/future-features.md`.
-  Pushing is never automatic. It refuses to edit during a merge or with conflicts.
+- **Review, never auto-commit** (decision, 2026-12-11; replaces committing each operation,
+  **not implemented yet**: today's code still commits after each operation, as described
+  under Operations).
+  - Operations only write files. Every change, including edits made in KiCad, stays
+    pending until the user commits it from the Changes view. Pending changes are grouped
+    by item (symbol, footprint, model, part, registry), and each commit has a message.
+  - Commit is local and works offline; Push is a separate, explicit action. Pushing is
+    never automatic.
+  - Undo uses a journal of pre-operation file contents (`git hash-object -w` blobs) instead
+    of commits.
+  - Once this lands, the outside-change recording described under Operations (temporary
+    index, "Record outside changes" commit) is removed.
+- It shows status (clean, dirty, ahead, behind), fetches in the background to show changes
+  from others, and refuses to edit during a merge or with conflicts.
 - Branching, merging, and review stay with external tools (GitHub Desktop, CLI). The app
   works on whatever branch is checked out.
-- Multi-user: each person clones the library repo and runs their own app, which serves
-  their clone to their own KiCad. Library paths in tables use an environment variable
-  (for example `${MYLIB}`) and the app generates machine-specific tables. One file per
-  symbol and per part keeps conflicts rare.
+- **Multi-user, many devices, many projects** (requirement, 2026-12-11).
+  - Each person clones the library repo and runs their own app, which serves their clone to
+    their own KiCad.
+  - Everything shared lives in the repo; only machine paths live in settings.
+  - Library paths in tables use `${KICATALOG}`. One file per symbol and per part keeps
+    conflicts rare.
+  - The HTTP nickname is shared: it is part of every placed `lib_id`, so it moves from
+    machine settings into the repo (planned: `registry/library.toml`).
+- **One library at a time** (decision, 2026-12-11), like GitHub Desktop. The app can know
+  several library repos but works in exactly one.
+  - Switching rewrites `KICATALOG` and needs KiCad to be closed.
+  - Schematics placed from another library keep rendering from their embedded copies, but
+    show as unknown parts until that library is active again.
+- **3D models use Git LFS from the start** (decision, 2026-12-11). Adding LFS later means
+  rewriting history in every clone. `init` should write the `.gitattributes` for
+  `models/**`, and the health check should verify `git lfs`. Not implemented yet.
 - Never modify a library file that is open in KiCad; warn instead. Always have a git commit
   or backup before the app rewrites KiCad files.
 
@@ -450,16 +515,22 @@ at RC1) on Windows 11. The spike scripts were throwaway and are not kept. Findin
   - Opening a specific symbol from outside is still impossible. Fallback: launch KiCad or the
     current project, and copy the symbol name to the clipboard for the Symbol Editor's filter
     box.
-  - IPC API in 10.0.8, read from the strings in `kiapi.dll`, `_eeschema.dll` and
-    `_pcbnew.dll` (not exercised at runtime):
-    - There is **no** open-library-item command, which corrects the earlier note that
-      `open_library_item` exists.
-    - Eeschema does have API handlers (`API_HANDLER_SCH`, `API_HANDLER_EDITOR`), and the
-      common commands include `RunAction`.
-    - Actions exist named `common.Control.showSymbolEditor` and
-      `common.Control.showFootprintEditor`. They might open an editor from outside through
-      the API, but not on a specific item. Needs a spike; the API server is off by default
+  - IPC API in 10.0.8, read from KiCad's source on 2026-12-11 (corrects the earlier
+    notes taken from DLL strings; details in `docs/kicad-integration.md`):
+    - There is no open-library-item command.
+    - Eeschema registers only `GetOpenDocuments` plus generic item editing. **`RunAction`
+      exists only in the PCB editor.**
+    - `common.Control.showSymbolEditor` and `showFootprintEditor` only open or raise an
+      editor, never on a specific item. Through the API they probably misfire: RunAction
+      passes `true` as the action parameter, which replaces the editor type.
+    - Not confirmed at runtime. The API server is off by default
       (`api.enable_server` in `kicad_common.json`).
+    - So "Edit in KiCad" stays the fallback: launch or raise KiCad, and copy the name to
+      the clipboard.
+  - **Clipboard placement looks possible.** Eeschema's paste accepts plain S-expression
+    text and keeps each symbol's `lib_id`, taking the graphics from the clipboard's own
+    `lib_symbols`. A generated snippet could therefore place a linked `KiCatalog:<MPN>`
+    part. Needs a runtime check.
 - **File formats.**
   - `kiutils` 1.4.8 is **lossy on KiCad 10 files** and must not be used for writing.
     Re-saving changed all 87 test files: it drops `exclude_from_sim`, `in_pos_files`,
@@ -472,8 +543,13 @@ at RC1) on Windows 11. The spike scripts were throwaway and are not kept. Findin
   - Decision: write a custom codec that keeps the original source text of untouched nodes
     and only re-emits the nodes it edits. That guarantees minimal diffs and preserves line
     endings.
-  - `kicad-cli sym upgrade` converts symdir → `.kicad_sym` but cannot produce a symdir; the
-    app does that split itself.
+  - `kicad-cli sym upgrade --force -o <name>.kicad_symdir/ <lib>.kicad_sym` **does**
+    produce a symdir, but only with the trailing slash; without it, it writes a single file
+    with that name. This corrects the earlier note; verified 2026-12-11. The app still does
+    the split itself.
+  - The stock `.kicad_sym` and `.kicad_symdir` shipped with 10.0.8 are not the same
+    revision: 17 of 537 `Device` symbols differ. KiCatalog imports from the symdir, while
+    KiCad's stock table uses the `.kicad_sym`.
 - **New lead: Remote Symbols panel.** KiCad 10.0.6+ adds View → Panels → Remote Symbols to
   Eeschema.
   - The panel is an embedded web view showing a provider's `panel_url`. The page talks to
@@ -490,8 +566,10 @@ at RC1) on Windows 11. The spike scripts were throwaway and are not kept. Findin
   - Potential: a parametric part search inside Eeschema, served by this app on localhost.
   - Problem: placement works by copying the part into another library, so placed parts
     would not link to the HTTP library.
-  - Next step (after Milestone 2): read KiCad's `panel_remote_symbol.cpp` for the full RPC
-    set, and spike a localhost panel.
+  - Source check (2026-12-11): every placement saves into a local
+    `<prefix>_<library>.kicad_sym` first, so the panel **cannot place linked KiCatalog
+    parts**. It is only worth revisiting as a search page combined with clipboard
+    placement.
 - Open: whether a SQLite index is needed at all. Decide once library size is known.
 - **Symbol Editor save into a symdir** (Milestone 1, KiCad 10.0.8):
   - KiCad's "Add Library" file picker only accepts `.kicad_sym` files, so a symdir has to
@@ -579,11 +657,29 @@ at RC1) on Windows 11. The spike scripts were throwaway and are not kept. Findin
    - Applied to the laptop's KiCad config on 2026-12-11, with the library repo at
      `../kicatalog-library`. Not yet done: a first real place-and-update round trip in
      KiCad, and warning about schematic usage before deleting an atomic.
-4. Optional distributor lookups.
-
 Feedback round 1 (2026-12-11): symbol names without spaces, batch import, 3D models bound
 to footprints, and no automatic commits of outside changes (all described above).
 Candidate features for later are collected in `docs/future-features.md`.
+
+Workflow plan (2026-12-11): the roadmap from here is in `docs/plan.md`:
+- A: KiCad integration investigation;
+- B: git review mode;
+- C: Tauri shell and UI restructure;
+- D: new-part speed, lifecycle;
+- E: KiCad integration features;
+- F: curation;
+- G: stock snapshots and history.
+
+Findings from the KiCad investigation are in `docs/kicad-integration.md`.
+
+Phase A status (2026-12-11):
+- Done: source investigation, the `kicad-cli` check, and stock-from-GitLab verification.
+- Done: KiCad endpoints that never error (panic guard with last good data,
+  poison-tolerant index lock).
+- Done: request telemetry (`GET /api/kicad/connection`, shown in KiCad… → Connection).
+  Only `KiCad/` user agents count towards the state.
+- Waiting on a KiCad session (checklist in `docs/kicad-integration.md`): clipboard
+  placement, re-reading categories, and runtime IPC behavior.
 
 ## Working conventions
 

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::AppState;
+use crate::telemetry::KicadRequest;
 
 type St = State<Arc<AppState>>;
 
@@ -30,6 +31,7 @@ pub fn router(state: Arc<AppState>, ui_dir: Option<PathBuf>) -> Router {
         .route("/api/parts/preview", post(part_preview))
         .route("/api/kicad/httplib", get(httplib_file))
         .route("/api/kicad/setup", get(kicad_setup_check).post(kicad_setup_apply))
+        .route("/api/kicad/connection", get(kicad_connection))
         .route("/api/projects", get(projects_list).post(projects_add))
         .route("/api/projects/remove", post(projects_remove))
         .route("/api/lint", post(lint))
@@ -438,25 +440,61 @@ async fn httplib_file(State(s): St) -> Response {
 
 // ---------------------------------------------------------------- KiCad HTTP library
 
-async fn kicad_root() -> Json<Value> {
-    Json(kicad_http::root())
+// Every list endpoint answers 200, serving the last good response if building a new one
+// fails: KiCad 10.0.8 can crash on an error answer to its background poll.
+
+/// Record one KiCad request (see `telemetry`).
+fn record(s: &AppState, headers: &HeaderMap, path: &str, body: &Value, fallback: bool, categories: bool) {
+    let header = |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let token_ok = header(header::AUTHORIZATION) == format!("Token {}", kicad_http::TOKEN);
+    let req = KicadRequest {
+        at: crate::telemetry::now(),
+        path: path.to_string(),
+        user_agent: header(header::USER_AGENT),
+        token_ok,
+        items: body.as_array().map(|a| a.len()),
+        fallback,
+    };
+    s.telemetry.record(req, categories.then_some(body));
 }
 
-async fn kicad_categories(State(s): St) -> Json<Value> {
-    Json(kicad_http::categories(&s.index()))
+async fn kicad_root(State(s): St, headers: HeaderMap) -> Json<Value> {
+    let v = kicad_http::root();
+    record(&s, &headers, "", &v, false, false);
+    Json(v)
 }
 
-async fn kicad_category(State(s): St, Path(file): Path<String>) -> Json<Value> {
+async fn kicad_categories(State(s): St, headers: HeaderMap) -> Json<Value> {
+    let (v, fallback) = s.telemetry.respond("categories", json!([]), || kicad_http::categories(&s.index()));
+    record(&s, &headers, "categories.json", &v, fallback, true);
+    Json(v)
+}
+
+async fn kicad_category(State(s): St, headers: HeaderMap, Path(file): Path<String>) -> Json<Value> {
     let id = file.strip_suffix(".json").unwrap_or(&file);
-    Json(kicad_http::category_parts(&s.index(), id))
+    let (v, fallback) =
+        s.telemetry.respond(&format!("category/{id}"), json!([]), || kicad_http::category_parts(&s.index(), id));
+    record(&s, &headers, &format!("parts/category/{file}"), &v, fallback, false);
+    Json(v)
 }
 
-async fn kicad_part(State(s): St, Path(file): Path<String>) -> Response {
+/// KiCad never calls this while category lists carry full records (Milestone 0), so an
+/// unknown part may still be a 404.
+async fn kicad_part(State(s): St, headers: HeaderMap, Path(file): Path<String>) -> Response {
     let id = file.strip_suffix(".json").unwrap_or(&file);
-    match kicad_http::part(&s.index(), id) {
+    let found = kicad_http::part(&s.index(), id);
+    record(&s, &headers, &format!("parts/{file}"), found.as_ref().unwrap_or(&Value::Null), false, false);
+    match found {
         Some(v) => Json(v).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({ "error": "unknown part" }))).into_response(),
     }
+}
+
+/// Is KiCad connected, and is it up to date? (Plain-language state plus the request log.)
+async fn kicad_connection(State(s): St) -> ApiResult<Json<Value>> {
+    let running = blocking(|| Ok(kicatalog_core::kicad_config::running_kicad())).await?;
+    let current = kicad_http::categories(&s.index());
+    Ok(Json(json!(s.telemetry.report(&current, running, kicad_http::POLL_SECONDS))))
 }
 
 // ---------------------------------------------------------------- KiCad setup (Milestone 3)

@@ -17,6 +17,8 @@ pub const API_VERSION: &str = "v1";
 /// Seconds between KiCad's background refreshes of the part lists (KiCad uses the
 /// categories timeout for that poll).
 pub const POLL_SECONDS: u32 = 30;
+/// Token written into the httplib file; KiCad sends it back as `Authorization: Token <token>`.
+pub const TOKEN: &str = "kicatalog";
 
 pub fn root() -> Value {
     json!({ "categories": "", "parts": "" })
@@ -135,7 +137,7 @@ pub fn httplib_file(port: u16) -> Value {
             "type": "REST_API",
             "api_version": API_VERSION,
             "root_url": format!("http://127.0.0.1:{port}/kicad"),
-            "token": "kicatalog",
+            "token": TOKEN,
             "timeout_parts_seconds": POLL_SECONDS,
             "timeout_categories_seconds": POLL_SECONDS,
         }
