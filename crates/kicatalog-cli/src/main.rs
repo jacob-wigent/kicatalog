@@ -77,6 +77,8 @@ fn main() -> anyhow::Result<()> {
             let library = library_or_settings(library, &settings)?;
             let port = port.or(settings.port).unwrap_or(DEFAULT_PORT);
             let state = Arc::new(AppState::new(library.clone(), &settings, port)?);
+            // Remember the resolved absolute path, so it works from any working directory.
+            let library = state.repo.root().to_path_buf();
             if settings.library.as_ref() != Some(&library) {
                 settings.library = Some(library);
                 settings.save().ok();

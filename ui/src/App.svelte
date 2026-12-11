@@ -207,27 +207,41 @@
     };
   }
 
+  // Symbol names never contain spaces; the server applies the same rule.
+  const itemName = (k: Kind, name: string) => (k === 'symbol' ? name.trim().replace(/\s/g, '_') : name);
+
   function renameItem(it: Item, k: Kind) {
     dialog = {
       title: `Rename ${label(k)} ${it.lib}:${it.name}`,
-      message: k === 'symbol' ? 'Derived symbols are updated to the new name.' : 'Symbols that default to this footprint are updated.',
+      message:
+        k === 'symbol'
+          ? 'Derived symbols are updated to the new name. Spaces become underscores.'
+          : 'Symbols that default to this footprint are updated, and its 3D models are renamed with it.',
       fields: [{ key: 'name', label: 'New name', value: it.name }],
       confirm: 'Rename',
-      run: ({ name }) => runOp({ op: 'rename_item', kind: k, lib: it.lib, old: it.name, new: name }, { kind: k, lib: it.lib, name }),
+      run: ({ name }) => {
+        const n = itemName(k, name);
+        return runOp({ op: 'rename_item', kind: k, lib: it.lib, old: it.name, new: n }, { kind: k, lib: it.lib, name: n });
+      },
     };
   }
 
   function copyItem(it: Item, k: Kind) {
     dialog = {
       title: `Copy ${label(k)} ${it.lib}:${it.name}`,
-      message: 'The copy gets a new identity. Missing parent symbols are copied along.',
+      message:
+        k === 'symbol'
+          ? 'The copy gets a new identity. Missing parent symbols are copied along. Spaces become underscores.'
+          : 'The copy gets a new identity and its own copy of the 3D models.',
       fields: [
         { key: 'dst', label: 'To library', value: it.lib, options: editableLibs },
         { key: 'name', label: 'Name', value: `${it.name}_copy` },
       ],
       confirm: 'Copy',
-      run: ({ dst, name }) =>
-        runOp({ op: 'copy_item', kind: k, lib: it.lib, name: it.name, dst_lib: dst, new_name: name }, { kind: k, lib: dst, name }),
+      run: ({ dst, name }) => {
+        const n = itemName(k, name);
+        return runOp({ op: 'copy_item', kind: k, lib: it.lib, name: it.name, dst_lib: dst, new_name: n }, { kind: k, lib: dst, name: n });
+      },
     };
   }
 
@@ -261,8 +275,8 @@
     if (p.fix === 'assign_uids' && p.kind && p.lib) Object.assign(body, { kind: p.kind, lib: p.lib });
     if (p.fix === 'regenerate_uid') Object.assign(body, { kind: p.kind, lib: p.lib, name: p.name });
     if (p.fix === 'convert_to_symdir') Object.assign(body, { lib: p.lib });
-    if (p.fix === 'copy_models') Object.assign(body, { lib: p.lib, name: p.name });
-    // init_registry and sync_tables need no arguments.
+    if (p.fix === 'bind_models' && p.lib && p.name) Object.assign(body, { lib: p.lib, name: p.name });
+    // init_registry, sync_tables and normalize_symbol_names need no arguments.
     try {
       await runOp(body);
     } catch (e) {
@@ -296,7 +310,8 @@
     regenerate_uid: 'New id',
     sync_tables: 'Sync tables',
     convert_to_symdir: 'Convert',
-    copy_models: 'Copy models',
+    bind_models: 'Bind models',
+    normalize_symbol_names: 'Replace spaces',
     init_registry: 'Create registry files',
   };
 </script>
@@ -514,6 +529,9 @@
         {#if index.problems.some((p) => p.fix === 'sync_tables')}
           <button onclick={() => fix({ fix: 'sync_tables' } as Problem)}>Sync library tables</button>
         {/if}
+        {#if index.problems.some((p) => p.fix === 'bind_models')}
+          <button onclick={() => fix({ fix: 'bind_models' } as Problem)}>Bind all 3D models</button>
+        {/if}
         <button onclick={() => (showProblems = false)}>Close</button>
       </header>
       <ul>
@@ -569,7 +587,7 @@
       report(r);
       await reload();
       kind = k;
-      selection = { kind: k, lib, name };
+      selection = { kind: k, lib, name: name ? itemName(k, name) : undefined };
       expanded.add(`${k}:${lib}`);
     }}
   />

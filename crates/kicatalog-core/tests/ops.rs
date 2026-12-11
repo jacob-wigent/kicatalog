@@ -145,7 +145,7 @@ fn footprint_import_without_models_is_flagged() {
         out.warnings
     );
     assert_eq!(w.problems("model_outside_repo"), 1);
-    w.run(|cx, s| ops::copy_models(cx, s, "Passives", "R_0603_1608Metric"));
+    w.run(|cx, s| ops::bind_models(cx, s, Some(("Passives", "R_0603_1608Metric"))));
     assert_eq!(w.problems("model_outside_repo"), 0);
 }
 
@@ -201,24 +201,109 @@ fn footprint_rename_move_and_library_rename_retarget_symbols() {
     fsutil::write_doc(&sym_path, &doc).unwrap();
     w.index = Index::build(&w.repo, w.stock.model_dir.as_deref()).unwrap();
 
+    // Models are bound to their footprint: they follow renames and moves.
     w.run(|cx, _| ops::rename_item(cx, Kind::Footprint, "Passives", "R_0603_1608Metric", "R_0603"));
     assert_eq!(w.index.symbol("Passives", "R").unwrap().info.footprint, "Passives:R_0603");
+    assert!(w.path("models/Passives.3dshapes/R_0603.step").is_file());
+    assert!(!w.path("models/Passives.3dshapes/R_0603_1608Metric.step").exists());
 
     w.run(|cx, _| ops::create_library(cx, Kind::Footprint, "Chip"));
     w.run(|cx, _| ops::move_item(cx, Kind::Footprint, "Passives", "R_0603", "Chip"));
     assert_eq!(w.index.symbol("Passives", "R").unwrap().info.footprint, "Chip:R_0603");
+    assert!(w.path("models/Chip.3dshapes/R_0603.step").is_file());
+    assert!(!w.path("models/Passives.3dshapes").exists(), "emptied model folder is removed");
 
     // Library rename moves the model folder of that library and rewrites model paths.
-    w.run(|cx, _| ops::rename_library(cx, Kind::Footprint, "Passives", "Resistors"));
-    assert!(w.path("models/Resistors.3dshapes/R_0603_1608Metric.step").is_file());
     w.run(|cx, _| ops::rename_library(cx, Kind::Footprint, "Chip", "SMD"));
     assert_eq!(w.index.symbol("Passives", "R").unwrap().info.footprint, "SMD:R_0603");
     let fp = w.index.footprint("SMD", "R_0603").unwrap();
-    // The model was imported into Passives' model folder; that folder moved with the
-    // Passives -> Resistors rename, and this footprint (by then in Chip) was repointed.
-    assert_eq!(fp.info.models, vec!["${KICATALOG}/models/Resistors.3dshapes/R_0603_1608Metric.step"]);
+    assert_eq!(fp.info.models, vec!["${KICATALOG}/models/SMD.3dshapes/R_0603.step"]);
     assert!(fp.model_status[0].exists, "{:?}", fp.model_status);
     assert!(w.index.problems.is_empty(), "{:?}", w.index.problems);
+}
+
+#[test]
+fn models_are_copied_with_footprints_and_deleted_with_them() {
+    let mut w = World::with_imports();
+    w.run(|cx, _| ops::copy_item(cx, Kind::Footprint, "Passives", "R_0603_1608Metric", "Passives", Some("R_Copy")));
+    assert_eq!(
+        w.index.footprint("Passives", "R_Copy").unwrap().info.models,
+        vec!["${KICATALOG}/models/Passives.3dshapes/R_Copy.step"]
+    );
+    assert!(w.path("models/Passives.3dshapes/R_0603_1608Metric.step").is_file(), "original keeps its model");
+    w.run(|cx, _| ops::delete_item(cx, Kind::Footprint, "Passives", "R_Copy"));
+    assert!(!w.path("models/Passives.3dshapes/R_Copy.step").exists());
+    assert!(w.path("models/Passives.3dshapes/R_0603_1608Metric.step").is_file());
+    assert!(w.index.problems.is_empty(), "{:?}", w.index.problems);
+}
+
+#[test]
+fn unbound_and_orphan_models_are_reported_and_fixable() {
+    let mut w = World::with_imports();
+    // Rename the footprint behind KiCatalog's back (as KiCad's editor would), and drop a
+    // stray model file into the models folder.
+    let old = w.path("footprints/Passives.pretty/R_0603_1608Metric.kicad_mod");
+    let mut doc = fsutil::read_doc(&old).unwrap();
+    footprint::rename(&mut doc, "R_Small");
+    fsutil::write_doc(&w.path("footprints/Passives.pretty/R_Small.kicad_mod"), &doc).unwrap();
+    std::fs::remove_file(&old).unwrap();
+    write(&w.path("models/Passives.3dshapes/Stray.step"), "stray");
+    w.index = Index::build(&w.repo, w.stock.model_dir.as_deref()).unwrap();
+    assert_eq!(w.problems("model_unbound"), 1);
+    assert_eq!(w.problems("orphan_model"), 1);
+
+    w.run(|cx, s| ops::bind_models(cx, s, None));
+    assert_eq!(
+        w.index.footprint("Passives", "R_Small").unwrap().info.models,
+        vec!["${KICATALOG}/models/Passives.3dshapes/R_Small.step"]
+    );
+    assert!(!w.path("models/Passives.3dshapes/R_0603_1608Metric.step").exists());
+    assert_eq!(w.problems("model_unbound"), 0);
+    assert_eq!(w.problems("orphan_model"), 1, "unrelated files are reported, never deleted");
+}
+
+#[test]
+fn symbol_names_never_contain_spaces() {
+    let mut w = World::with_imports();
+    w.run(|cx, _| ops::rename_item(cx, Kind::Symbol, "Passives", "R", "R Small US"));
+    assert!(w.index.symbol("Passives", "R_Small_US").is_some());
+    assert_eq!(w.index.symbol("Passives", "R_Derived").unwrap().info.extends.as_deref(), Some("R_Small_US"));
+    w.run(|cx, _| ops::copy_item(cx, Kind::Symbol, "Passives", "R_Small_US", "Passives", Some(" R  Copy ")));
+    assert!(w.index.symbol("Passives", "R__Copy").is_some());
+
+    // A name with spaces created outside KiCatalog is reported and fixable.
+    let src = w.path("symbols/Passives.kicad_symdir/R_Derived.kicad_sym");
+    let mut doc = fsutil::read_doc(&src).unwrap();
+    symbol::rename(symbol::single_mut(&mut doc).unwrap(), "R Derived");
+    fsutil::write_doc(&w.path("symbols/Passives.kicad_symdir/R Derived.kicad_sym"), &doc).unwrap();
+    std::fs::remove_file(&src).unwrap();
+    w.index = Index::build(&w.repo, None).unwrap();
+    assert_eq!(w.problems("symbol_name_spaces"), 1);
+    w.run(|cx, _| ops::normalize_symbol_names(cx));
+    assert!(w.index.symbol("Passives", "R_Derived").is_some());
+    assert!(w.index.problems.is_empty(), "{:?}", w.index.problems);
+}
+
+#[test]
+fn batch_import_shares_parents_and_skips_conflicts() {
+    let mut w = World::new();
+    w.run(|cx, _| ops::create_library(cx, Kind::Symbol, "Passives"));
+    let items: Vec<ops::StockRef> = ["R_Derived", "R"]
+        .iter()
+        .map(|n| ops::StockRef { lib: "Device".into(), name: n.to_string() })
+        .collect();
+    // R_Derived brings R along, so the explicit R is a name clash and is skipped.
+    let out = w.run(|cx, s| ops::import_batch(cx, s, Kind::Symbol, &items, "Passives", true));
+    assert!(w.index.symbol("Passives", "R").is_some() && w.index.symbol("Passives", "R_Derived").is_some());
+    assert!(out.warnings.iter().any(|m| m.starts_with("Skipped Device:R:")), "{:?}", out.warnings);
+    // Nothing importable at all is an error.
+    assert!(w.try_run(|cx, s| ops::import_batch(cx, s, Kind::Symbol, &items, "Passives", true)).is_err());
+
+    w.run(|cx, _| ops::create_library(cx, Kind::Footprint, "Chip"));
+    let fps = [ops::StockRef { lib: "Resistor_SMD".into(), name: "R_0603_1608Metric".into() }];
+    let out = w.run(|cx, s| ops::import_batch(cx, s, Kind::Footprint, &fps, "Chip", true));
+    assert_eq!(out.message, "Import footprint Resistor_SMD:R_0603_1608Metric into Chip");
+    assert!(w.path("models/Chip.3dshapes/R_0603_1608Metric.step").is_file());
 }
 
 #[test]
@@ -294,7 +379,7 @@ fn git_available() -> bool {
 }
 
 #[test]
-fn git_commits_each_operation_and_snapshots_outside_changes() {
+fn git_commits_operations_without_outside_changes() {
     if !git_available() {
         return;
     }
@@ -311,20 +396,53 @@ fn git_commits_each_operation_and_snapshots_outside_changes() {
     assert!(git.commit_paths(&out.touched, &out.message).unwrap().is_some());
     assert_eq!(git.status().unwrap().dirty, 0);
 
-    // A change made "in KiCad" plus an unrelated file outside the library paths.
-    write(&w.path("symbols/Passives.kicad_symdir/Drawn.kicad_sym"), &fixture("R.kicad_sym"));
+    // Changes made "in KiCad": a new symbol, and an edit to one that will be renamed.
+    let lib_dir = "symbols/Passives.kicad_symdir";
+    write(&w.path(&format!("{lib_dir}/R.kicad_sym")), &fixture("R.kicad_sym"));
+    let out = w.run(|cx, _| ops::create_library(cx, Kind::Footprint, "Chip"));
+    git.commit_paths(&[w.path(&format!("{lib_dir}/R.kicad_sym"))], "Add R").unwrap();
+    git.commit_paths(&out.touched, &out.message).unwrap();
+    write(&w.path(&format!("{lib_dir}/Drawn.kicad_sym")), &fixture("R.kicad_sym").replace("\"R\"", "\"Drawn\""));
+    let edited = fixture("R.kicad_sym").replace("Resistor", "Resistor (edited in KiCad)");
+    write(&w.path(&format!("{lib_dir}/R.kicad_sym")), &edited);
     write(&w.path("notes.txt"), "not library content");
-    assert!(git.snapshot_external_changes().unwrap().is_some());
-    let st = git.status().unwrap();
-    assert_eq!(st.dirty, 1, "only notes.txt remains uncommitted");
-    assert!(git.snapshot_external_changes().unwrap().is_none());
-    let log =
-        std::process::Command::new("git").arg("-C").arg(w.repo.root()).args(["log", "--format=%s"]).output().unwrap();
-    let log = String::from_utf8_lossy(&log.stdout);
+
+    // An operation on an untouched file leaves the outside changes uncommitted.
+    let before = git.outside_changes().unwrap();
+    assert_eq!(before.len(), 2, "{before:?}");
+    let out = w.run(|cx, _| ops::create_library(cx, Kind::Footprint, "Other"));
+    let c = git.commit_operation(&out.touched, &out.message, &before).unwrap();
+    assert!(c.commit.is_some() && c.recorded.is_none());
+    assert_eq!(git.status().unwrap().dirty, 3, "Drawn, R and notes.txt stay uncommitted");
+
+    // Renaming the edited symbol must commit its outside edit first, separately.
+    let before = git.outside_changes().unwrap();
+    let out = w.run(|cx, _| ops::rename_item(cx, Kind::Symbol, "Passives", "R", "R_US"));
+    let c = git.commit_operation(&out.touched, &out.message, &before).unwrap();
+    assert_eq!(c.recorded.as_ref().unwrap().1, vec![format!("{lib_dir}/R.kicad_sym")]);
+    let git_out = |args: &[&str]| {
+        let o = std::process::Command::new("git").arg("-C").arg(w.repo.root()).args(args).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
     assert_eq!(
-        log.lines().collect::<Vec<_>>(),
-        ["Record library changes made outside KiCatalog", "Create symbol library Passives", "Initial library"]
+        git_out(&["log", "--format=%s"]).lines().collect::<Vec<_>>(),
+        [
+            "Rename symbol Passives:R to Passives:R_US",
+            "Record outside changes to R.kicad_sym",
+            "Create footprint library Other",
+            "Create footprint library Chip",
+            "Add R",
+            "Create symbol library Passives",
+            "Initial library"
+        ]
     );
+    // The recorded commit holds the KiCad edit exactly; the rename commit only the rename.
+    assert!(git_out(&["show", "HEAD~1:symbols/Passives.kicad_symdir/R.kicad_sym"]).contains("edited in KiCad"));
+    let rename_diff = git_out(&["diff", "-M", "HEAD~1", "HEAD"]);
+    assert!(rename_diff.contains("rename to symbols/Passives.kicad_symdir/R_US.kicad_sym"), "{rename_diff}");
+    assert!(!rename_diff.contains("edited in KiCad"), "{rename_diff}");
+    let st = git.status().unwrap();
+    assert_eq!(st.dirty, 2, "Drawn and notes.txt are still uncommitted");
 }
 
 /// With a real kicad-cli, imported footprints are normalised so that re-saving them in

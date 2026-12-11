@@ -10,7 +10,7 @@
   }: {
     initialKind: Kind;
     libraries: LibraryEntry[];
-    onimported: (r: OpResult, kind: Kind, lib: string, name: string) => void;
+    onimported: (r: OpResult, kind: Kind, lib: string, name: string | undefined) => void;
     onclose: () => void;
   } = $props();
 
@@ -19,7 +19,10 @@
   let query = $state('');
   let items: StockItem[] = $state([]);
   let total = $state(0);
+  // `selected` is the item being previewed; `picked` is what will be imported.
   let selected = $state<StockItem | null>(null);
+  let picked = $state<StockItem[]>([]);
+  let anchor = -1;
   let info = $state<Record<string, unknown> | null>(null);
   let dest = $state('');
   let copyModels = $state(true);
@@ -48,7 +51,41 @@
     }, 150);
   });
 
-  async function select(item: StockItem) {
+  const key = (it: StockItem) => `${it.lib}:${it.name}`;
+  let pickedKeys = $derived(new Set(picked.map(key)));
+
+  function switchKind(k: Kind) {
+    kind = k;
+    selected = null;
+    picked = [];
+    anchor = -1;
+  }
+
+  // Click selects one item, Ctrl/Cmd-click toggles, Shift-click selects a range.
+  function click(item: StockItem, i: number, e: MouseEvent) {
+    if (e.shiftKey && anchor >= 0) {
+      const [a, z] = anchor < i ? [anchor, i] : [i, anchor];
+      const range = items.slice(a, z + 1).filter((it) => !pickedKeys.has(key(it)));
+      picked = [...picked, ...range];
+    } else if (e.ctrlKey || e.metaKey) {
+      toggle(item);
+      anchor = i;
+    } else {
+      picked = [item];
+      anchor = i;
+    }
+    preview(item);
+  }
+
+  function toggle(item: StockItem) {
+    picked = pickedKeys.has(key(item)) ? picked.filter((p) => key(p) !== key(item)) : [...picked, item];
+  }
+
+  function pickAllShown() {
+    picked = [...picked, ...items.filter((it) => !pickedKeys.has(key(it)))];
+  }
+
+  async function preview(item: StockItem) {
     selected = item;
     info = null;
     try {
@@ -58,17 +95,20 @@
     }
   }
 
-  async function doImport() {
-    if (!selected || !dest) return;
+  async function doImport(only?: StockItem) {
+    const batch = only ? [only] : picked;
+    if (batch.length === 0 || !dest) return;
     busy = true;
     error = '';
     try {
-      const body =
-        kind === 'symbol'
-          ? { op: 'import_symbol', lib: selected.lib, name: selected.name, dst_lib: dest }
-          : { op: 'import_footprint', lib: selected.lib, name: selected.name, dst_lib: dest, copy_models: copyModels };
-      const r = await api.op(body);
-      onimported(r, kind, dest, selected.name);
+      const r = await api.op({
+        op: 'import_items',
+        kind,
+        items: batch.map((it) => ({ lib: it.lib, name: it.name })),
+        dst_lib: dest,
+        copy_models: copyModels,
+      });
+      onimported(r, kind, dest, batch[0].name);
     } catch (e) {
       error = (e as Error).message;
     } finally {
@@ -84,8 +124,8 @@
     <header>
       <h2>Import from KiCad libraries</h2>
       <div class="tabs">
-        <button class:active={kind === 'symbol'} onclick={() => ((kind = 'symbol'), (selected = null))}>Symbols</button>
-        <button class:active={kind === 'footprint'} onclick={() => ((kind = 'footprint'), (selected = null))}>Footprints</button>
+        <button class:active={kind === 'symbol'} onclick={() => switchKind('symbol')}>Symbols</button>
+        <button class:active={kind === 'footprint'} onclick={() => switchKind('footprint')}>Footprints</button>
       </div>
       <button onclick={onclose}>Close</button>
     </header>
@@ -93,22 +133,36 @@
       <div class="list">
         <!-- svelte-ignore a11y_autofocus -->
         <input placeholder="Search, e.g. device r_small or 0603 resistor_smd" bind:value={query} autofocus />
-        <div class="muted count">{total} match{total === 1 ? '' : 'es'}{total > items.length ? `, showing ${items.length}` : ''}</div>
+        <div class="muted count">
+          {total} match{total === 1 ? '' : 'es'}{total > items.length ? `, showing ${items.length}` : ''}
+          <span class="spacer"></span>
+          <button class="link" onclick={pickAllShown} disabled={items.length === 0}>Select all shown</button>
+          {#if picked.length}<button class="link" onclick={() => (picked = [])}>Clear</button>{/if}
+        </div>
         <ul>
-          {#each items as it (it.lib + ':' + it.name)}
+          {#each items as it, i (key(it))}
             <li>
-              <button class:sel={selected === it} onclick={() => select(it)} ondblclick={doImport}>
+              <button
+                class:sel={pickedKeys.has(key(it))}
+                class:cur={selected === it}
+                onclick={(e) => click(it, i, e)}
+                ondblclick={() => doImport(it)}
+              >
                 <span class="muted">{it.lib}:</span>{it.name}
               </button>
             </li>
           {/each}
         </ul>
+        <div class="muted hint-line">Ctrl/⌘-click or Shift-click to select several; double-click imports one.</div>
       </div>
       <div class="detail">
         {#if selected}
           <Preview source="stock" {kind} lib={selected.lib} name={selected.name} units={Number(info?.unit_count ?? 1)} />
           <div class="meta">
             <div class="title mono">{selected.lib}:{selected.name}</div>
+            {#if kind === 'symbol' && /\s/.test(selected.name)}
+              <div class="muted">Imported as {selected.name.trim().replace(/\s/g, '_')} (no spaces in symbol names)</div>
+            {/if}
             <div>{text('description')}</div>
             {#if kind === 'symbol' && info}
               <div class="muted">
@@ -134,7 +188,9 @@
       {#if kind === 'footprint'}
         <label><input type="checkbox" bind:checked={copyModels} /> Copy 3D models into the library</label>
       {/if}
-      <button class="primary" disabled={!selected || !dest || busy} onclick={doImport}>Import</button>
+      <button class="primary" disabled={picked.length === 0 || !dest || busy} onclick={() => doImport()}>
+        {busy ? 'Importing…' : picked.length > 1 ? `Import ${picked.length}` : 'Import'}
+      </button>
     </footer>
     {#if targets.length === 0}
       <div class="hint muted">Create a {kind} library first to import into.</div>
@@ -195,15 +251,33 @@
     padding: 8px;
     gap: 4px;
   }
-  .count {
-    font-size: 11px;
-  }
   ul {
     list-style: none;
     margin: 0;
     padding: 0;
     overflow: auto;
     flex: 1;
+  }
+  .count {
+    font-size: 11px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .spacer {
+    flex: 1;
+  }
+  button.link {
+    border: none;
+    background: none;
+    padding: 0;
+    color: var(--accent, inherit);
+    text-decoration: underline;
+    cursor: pointer;
+    font-size: 11px;
+  }
+  .hint-line {
+    font-size: 11px;
   }
   li button {
     display: block;
@@ -216,11 +290,17 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  li button:hover {
+  /* Same behaviour as the library tree: hover tint, and selected rows keep the selection
+     colour while hovered (these selectors outrank the global button:hover rule). */
+  li button:hover:not(:disabled) {
     background: var(--hover);
   }
-  li button.sel {
+  li button.sel,
+  li button.sel:hover:not(:disabled) {
     background: var(--select);
+  }
+  li button.cur {
+    font-weight: 600;
   }
   .detail {
     display: grid;

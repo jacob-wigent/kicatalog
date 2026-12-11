@@ -111,6 +111,13 @@ impl LibraryRepo {
         format!("${{{PATH_VAR}}}/models/{fp_lib}{MODELS_SUFFIX}/{file}")
     }
 
+    /// Where a footprint's 3D models belong. Models are bound to their footprint, as if
+    /// embedded: `models/<fp lib>.3dshapes/<footprint>.<ext>`, so the models folder mirrors
+    /// the footprints folder. One uri per entry of `models`, in order.
+    pub fn bound_model_uris(&self, fp_lib: &str, fp_name: &str, models: &[String]) -> Vec<String> {
+        bound_model_files(fp_name, models).iter().map(|f| self.model_uri(fp_lib, f)).collect()
+    }
+
     /// Resolve `${KICATALOG}`-relative paths to the filesystem.
     pub fn resolve_var_path(&self, path: &str) -> Option<PathBuf> {
         let prefix = format!("${{{PATH_VAR}}}/");
@@ -120,4 +127,33 @@ impl LibraryRepo {
     pub fn rel(&self, path: &Path) -> String {
         fsutil::rel(&self.root, path)
     }
+}
+
+/// File names for a footprint's models: `<footprint>.<ext>` keeping each model's own
+/// extension; a second model with the same extension gets `_2`, then `_3`, and so on.
+pub fn bound_model_files(fp_name: &str, models: &[String]) -> Vec<String> {
+    let stem = fsutil::file_stem_for(fp_name);
+    let mut used: Vec<String> = Vec::new();
+    for m in models {
+        let ext = model_extension(m);
+        let mut n = 1;
+        loop {
+            let base = if n == 1 { stem.clone() } else { format!("{stem}_{n}") };
+            let file = match &ext {
+                Some(e) => format!("{base}.{e}"),
+                None => base,
+            };
+            if !used.iter().any(|u| u.eq_ignore_ascii_case(&file)) {
+                used.push(file);
+                break;
+            }
+            n += 1;
+        }
+    }
+    used
+}
+
+fn model_extension(path: &str) -> Option<String> {
+    let file = path.rsplit(['/', '\\']).next()?;
+    file.rsplit_once('.').map(|(_, e)| e.to_string()).filter(|e| !e.is_empty())
 }

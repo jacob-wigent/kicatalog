@@ -313,14 +313,40 @@ ui/                       Svelte 5 + Vite; talks only to /api
   block.
 - Operations (`POST /api/ops`) run one at a time, in this order:
   1. Refuse while a git merge, rebase, or conflict is present.
-  2. Commit any outside changes to library paths ("Record library changes made outside
-     KiCatalog"), so KiCad edits are never mixed into an app commit.
+  2. Capture outside changes to library paths (edits made in KiCad): `git hash-object -w`
+     stores each changed file's current content as a blob, but nothing is committed.
   3. Rebuild the index.
   4. Run the operation.
-  5. Commit only the touched paths, with a descriptive message.
-- 3D models imported with a footprint are copied to `models/<fp lib>.3dshapes/` and
-  referenced as `${KICATALOG}/models/...`. Renaming a footprint library moves that folder
-  and repoints every footprint that uses it.
+  5. Commit only the touched paths, with a descriptive message (batch operations add one
+     line per item to the message body). Outside changes stay uncommitted, for the user
+     to commit or discard. **Exception:** if the operation changed a file that also had
+     outside changes, those changes are committed first, alone and exactly as captured
+     ("Record outside changes to …"). That commit is built on a temporary index
+     (`GIT_INDEX_FILE`, `commit-tree`, `update-ref`), so the user's staging area is
+     untouched; it skips commit hooks. The app's own commit then holds only its edit.
+     (Decision, 2026-12-11: replaces committing all outside changes before every
+     operation.)
+- **3D models are bound to their footprint** (decision, 2026-12-11), standing in for
+  embedding: a footprint `footprints/<Lib>.pretty/<Name>.kicad_mod` uses
+  `models/<Lib>.3dshapes/<Name>.<ext>`, referenced as `${KICATALOG}/models/...`. A second
+  model with the same extension becomes `<Name>_2.<ext>`. The models folder therefore
+  mirrors the footprints folder:
+  - Import copies the stock model to the bound name. Copying a footprint gives the copy its
+    own model files.
+  - Renaming or moving a footprint moves its models. Deleting a footprint deletes them.
+    Renaming a footprint library moves its `.3dshapes` folder.
+  - A model file is only deleted when no footprint references it any more.
+  - Health checks: `model_unbound` (wrong place, for example after a rename in KiCad) and
+    `model_outside_repo`, both fixed by "Bind models". `orphan_model` (a file no footprint
+    uses) is only reported, never deleted automatically.
+- **Symbol names contain no whitespace** (decision, 2026-12-11; may become part of the
+  conventions editor in `docs/future-features.md`). Rename, copy and import replace
+  whitespace with underscores (`fsutil::normalize_symbol_name`); import also fixes the
+  `extends` links. Existing names with spaces get a `symbol_name_spaces` warning, fixed by
+  "Replace spaces". Footprint names are unchanged.
+- Batch import (`import_items` op) imports several stock items into one library as a single
+  commit. Items that cannot be imported, such as a name clash, are skipped with a warning.
+  The operation fails only if nothing could be imported.
 - Previews: `kicad-cli` renders into a temporary symdir or `.pretty`, and the result is
   cached in the platform cache dir, keyed by a hash of the content and the KiCad version.
   About 0.3 s uncached, a few ms cached.
@@ -356,8 +382,8 @@ Features:
 - Library file manager: create libraries (the app creates the folders and registers them in
   the lib tables), create, rename, move, copy, and delete symbols and footprints, update
   parts that reference them, and warn when saved schematics use the item.
-- Import a single symbol or footprint from KiCad's stock libraries, along with its 3D model
-  and corrected paths.
+- Import symbols or footprints from KiCad's stock libraries (one or many at a time), along
+  with their 3D models and corrected paths.
 - Health checks: missing models, duplicate names, broken references in either direction.
 - Optional lookup from an MPN against Mouser (Search API, key by request) or Digi-Key
   (Product Information API v4, OAuth2) to fill manufacturer, description, datasheet, and
@@ -371,7 +397,9 @@ Drawing symbols and footprints stays in KiCad's own editors.
 - The app calls the `git` command and relies on the machine's existing credentials, so
   private repos work without the app handling passwords.
 - It auto-commits locally after each user action with a descriptive message, which gives
-  undo. It shows status (clean, dirty, ahead, behind) and offers Pull and Push buttons.
+  undo. Changes made outside the app are not committed automatically (see Operations
+  above). It shows status (clean, dirty, ahead, behind) and offers Pull and Push buttons.
+  A deeper, Altium-like interface is planned in `docs/future-features.md`.
   Pushing is never automatic. It refuses to edit during a merge or with conflicts.
 - Branching, merging, and review stay with external tools (GitHub Desktop, CLI). The app
   works on whatever branch is checked out.
@@ -548,12 +576,14 @@ at RC1) on Windows 11. The spike scripts were throwaway and are not kept. Findin
      first. Afterwards, Tools → Update Symbols from Library in KiCad refreshes the fields.
    - **Known projects** live in the app settings. Each part shows which projects and
      references use it.
-   - Not yet done: applying the setup to the real KiCad config. It needs the app pointed
-     at the real library repo first, because the dev server currently runs on a scratch
-     library, so applying now would point `KICATALOG` there. Also: a first real
-     place-and-update round trip in KiCad, and warning about schematic usage before
-     deleting an atomic.
+   - Applied to the laptop's KiCad config on 2026-12-11, with the library repo at
+     `../kicatalog-library`. Not yet done: a first real place-and-update round trip in
+     KiCad, and warning about schematic usage before deleting an atomic.
 4. Optional distributor lookups.
+
+Feedback round 1 (2026-12-11): symbol names without spaces, batch import, 3D models bound
+to footprints, and no automatic commits of outside changes (all described above).
+Candidate features for later are collected in `docs/future-features.md`.
 
 ## Working conventions
 

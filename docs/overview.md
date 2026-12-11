@@ -22,7 +22,7 @@ Browser UI ──/api─────────┘                         │
 |---|---|
 | `symbols/*.kicad_symdir/` | Atomic symbols, one `.kicad_sym` file per symbol |
 | `footprints/*.pretty/` | Atomic footprints |
-| `models/<fp lib>.3dshapes/` | 3D models copied in with footprints |
+| `models/<fp lib>.3dshapes/` | 3D models, bound to their footprint: `<footprint name>.<ext>` |
 | `parts/<type>/<MPN>.toml` | One file per part |
 | `registry/*.toml` | Parameter definitions, part types, KiCad export mapping, aliases |
 | `sym-lib-table`, `fp-lib-table` | Lists the atomic libraries; KiCad loads these via `${KICATALOG}` |
@@ -36,13 +36,21 @@ does not break parts.
 ### 1. Atomic library manager ("Symbols & footprints" tab)
 - Tree of libraries → items, with an SVG preview and properties panel.
 - Create, rename, and delete libraries; rename, copy, move, and delete items. Renames also fix
-  up what points at the item (derived symbols, symbols' default footprint, model paths).
-- **Import from KiCad…**: search the stock KiCad libraries and copy one symbol or footprint
-  in. Parent symbols come along, 3D models are copied into `models/`, and footprints are
-  normalised with `kicad-cli fp upgrade` so your first KiCad save shows only your edit.
+  up what points at the item (derived symbols, symbols' default footprint).
+- Symbol names never contain spaces: they become underscores.
+- **3D models are bound to their footprint**, as if embedded. A footprint `Lib:Name` uses
+  `models/Lib.3dshapes/Name.step`. Renaming, moving, copying, or deleting the footprint
+  does the same to its model.
+- **Import from KiCad…**: search the stock KiCad libraries and import one or many items in
+  one go (Ctrl/Shift-click), as a single commit. Parent symbols come along, 3D models are
+  copied in under the footprint's name, and footprints are normalised with
+  `kicad-cli fp upgrade` so your first KiCad save shows only your edit.
 - "Used by" counts per atomic; an atomic used by a part cannot be deleted.
-- **Problems** panel: health checks (missing/duplicate ids, table out of sync, missing 3D
-  models, broken `extends`, etc.), many with a one-click fix.
+- **Problems** panel: health checks, many with a one-click fix. They cover:
+  - missing or duplicate ids, and broken `extends`;
+  - a library table out of sync;
+  - 3D models that are missing, outside the repo, not named after their footprint, or orphaned;
+  - symbol names with spaces.
 
 ### 2. Parts ("Parts" tab)
 - Parts grouped by type (resistor, capacitor, inductor, diode, connector), in a sortable table.
@@ -84,10 +92,15 @@ It refuses while KiCad is running and backs up every file first.
 ### 6. Git, automatically
 Each change made in the app runs these steps in order (`POST /api/ops`):
 1. Refuse if a merge or rebase is in progress.
-2. Commit any edits made outside the app ("Record library changes made outside KiCatalog").
+2. Note any edits made outside the app (in KiCad). They are saved as git blobs but **not
+   committed**.
 3. Re-scan the repo.
 4. Make the change.
-5. Commit only the touched files with a descriptive message.
+5. Commit only the files it touched.
+
+Your KiCad edits stay uncommitted for you to deal with. The one exception: if the app
+changes a file you also edited in KiCad, your edit is committed first in its own
+"Record outside changes" commit, so the app's commit contains only its own change.
 
 Pushing and pulling are up to you.
 
@@ -117,6 +130,7 @@ Start the server **before** KiCad, or the parts library will silently be missing
 KiCad restarts.
 
 ## Not done yet
+(See also [future-features.md](future-features.md).)
 - Desktop shell and tray (Tauri), start at login.
 - File watcher (use Rescan after editing in KiCad).
 - A first real round trip in KiCad: place a part, edit it, then run Update Symbols from

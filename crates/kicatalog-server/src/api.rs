@@ -185,6 +185,20 @@ enum OpRequest {
         lib: String,
         name: String,
     },
+    /// Bind 3D models to their footprints (one footprint with lib and name, else all).
+    BindModels {
+        lib: Option<String>,
+        name: Option<String>,
+    },
+    /// Import several stock items into one library, as one commit.
+    ImportItems {
+        kind: Kind,
+        items: Vec<ops::StockRef>,
+        dst_lib: String,
+        #[serde(default = "yes")]
+        copy_models: bool,
+    },
+    NormalizeSymbolNames,
     SavePart {
         part: PartInput,
     },
@@ -211,10 +225,14 @@ async fn run_op(State(s): St, Json(req): Json<OpRequest>) -> ApiResult<Json<OpRe
     let resp = blocking(move || {
         let s = st;
         let use_git = s.git.is_repo();
-        if use_git {
+        // Outside changes (edits made in KiCad) are captured but not committed, unless the
+        // operation changes the same files (see Git::commit_operation).
+        let before = if use_git {
             s.git.ensure_editable()?;
-            s.git.snapshot_external_changes()?;
-        }
+            s.git.outside_changes()?
+        } else {
+            Vec::new()
+        };
         // Start from the files as they are now (KiCad may have changed them).
         let index = s.rebuild_index()?;
         let cx = Ctx { repo: &s.repo, index: &index, kicad_cli: s.install.kicad_cli.as_deref() };
@@ -236,14 +254,33 @@ async fn run_op(State(s): St, Json(req): Json<OpRequest>) -> ApiResult<Json<OpRe
             OpRequest::ImportFootprint { lib, name, dst_lib, copy_models } => {
                 ops::import_footprint(&cx, &s.stock, &lib, &name, &dst_lib, copy_models)
             }
-            OpRequest::CopyModels { lib, name } => ops::copy_models(&cx, &s.stock, &lib, &name),
+            OpRequest::CopyModels { lib, name } => ops::bind_models(&cx, &s.stock, Some((&lib, &name))),
+            OpRequest::BindModels { lib, name } => {
+                ops::bind_models(&cx, &s.stock, lib.as_deref().zip(name.as_deref()))
+            }
+            OpRequest::ImportItems { kind, items, dst_lib, copy_models } => {
+                ops::import_batch(&cx, &s.stock, kind, &items, &dst_lib, copy_models)
+            }
+            OpRequest::NormalizeSymbolNames => ops::normalize_symbol_names(&cx),
             OpRequest::SavePart { part } => ops::save_part(&cx, &part),
             OpRequest::DeletePart { id } => ops::delete_part(&cx, &id),
             OpRequest::InitRegistry => ops::init_registry(&cx),
         }?;
         s.rebuild_index()?;
-        let commit = if use_git { s.git.commit_paths(&out.touched, &out.message)? } else { None };
-        Ok(OpResponse { message: out.message, warnings: out.warnings, commit })
+        let mut warnings = out.warnings.clone();
+        let commit = if use_git {
+            let c = s.git.commit_operation(&out.touched, &out.commit_message(), &before)?;
+            if let Some((id, paths)) = &c.recorded {
+                warnings.push(format!(
+                    "This operation changed {} file(s) that also had changes made outside KiCatalog;                      those changes were committed first, on their own (commit {id})",
+                    paths.len()
+                ));
+            }
+            c.commit
+        } else {
+            None
+        };
+        Ok(OpResponse { message: out.message, warnings, commit })
     })
     .await?;
     Ok(Json(resp))

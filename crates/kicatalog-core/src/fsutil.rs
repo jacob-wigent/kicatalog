@@ -49,6 +49,19 @@ pub fn file_stem_for(name: &str) -> String {
     out
 }
 
+/// Symbol names may not contain whitespace: surrounding whitespace is trimmed and any other
+/// whitespace becomes an underscore ("R Small" -> "R_Small").
+pub fn normalize_symbol_name(name: &str) -> String {
+    name.trim().chars().map(|c| if c.is_whitespace() { '_' } else { c }).collect()
+}
+
+/// A key for comparing paths: forward slashes, and case-folded where the file system is
+/// case-insensitive (Windows, macOS).
+pub fn path_key(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if cfg!(any(windows, target_os = "macos")) { s.to_lowercase() } else { s }
+}
+
 /// Validate a library or item name typed by the user.
 pub fn validate_name(name: &str, what: &str) -> Result<()> {
     if name.trim().is_empty() || name != name.trim() {

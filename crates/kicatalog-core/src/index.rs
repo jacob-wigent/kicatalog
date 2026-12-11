@@ -124,6 +124,7 @@ impl Index {
         let mut b = Builder { repo, stock_models, index };
         b.scan_symbols()?;
         b.scan_footprints()?;
+        b.check_orphan_models()?;
         b.check_tables()?;
         b.check_symbols();
         b.check_uids();
@@ -301,7 +302,17 @@ impl Builder<'_> {
                     );
                 }
                 let model_status: Vec<ModelStatus> = info.models.iter().map(|m| self.model_status(m)).collect();
-                for m in &model_status {
+                let bound = self.repo.bound_model_uris(lib, &info.name, &info.models);
+                for (m, want) in model_status.iter().zip(&bound) {
+                    if m.exists && m.in_repo && &m.path != want {
+                        self.problem(
+                            Severity::Warning,
+                            "model_unbound",
+                            format!("3D model {} should be stored as {want}", m.path),
+                            Some((Kind::Footprint, lib, Some(&info.name))),
+                            Some("bind_models"),
+                        );
+                    }
                     if !m.exists {
                         self.problem(
                             Severity::Warning,
@@ -316,7 +327,7 @@ impl Builder<'_> {
                             "model_outside_repo",
                             format!("3D model lives outside the library repo: {}", m.path),
                             Some((Kind::Footprint, lib, Some(&info.name))),
-                            Some("copy_models"),
+                            Some("bind_models"),
                         );
                     }
                 }
@@ -330,6 +341,43 @@ impl Builder<'_> {
                 count += 1;
             }
             self.push_library(Kind::Footprint, lib, LibFormat::Pretty, &path, count);
+        }
+        Ok(())
+    }
+
+    /// Files in the repo's models folder that no footprint references.
+    fn check_orphan_models(&mut self) -> Result<()> {
+        let used: std::collections::HashSet<String> = self
+            .index
+            .footprints
+            .iter()
+            .flat_map(|f| f.model_status.iter())
+            .filter_map(|m| m.resolved.as_deref())
+            .map(|r| fsutil::path_key(Path::new(r)))
+            .collect();
+        let mut stack = vec![self.repo.models_dir()];
+        let mut orphans = Vec::new();
+        while let Some(dir) = stack.pop() {
+            if !dir.is_dir() {
+                continue;
+            }
+            for p in fsutil::list_dir(&dir)? {
+                if p.is_dir() {
+                    stack.push(p);
+                } else if fsutil::file_name(&p) != ".gitkeep" && !used.contains(&fsutil::path_key(&p)) {
+                    orphans.push(self.repo.rel(&p));
+                }
+            }
+        }
+        orphans.sort();
+        for rel in orphans {
+            self.problem(
+                Severity::Info,
+                "orphan_model",
+                format!("{rel} is not used by any footprint"),
+                None,
+                None,
+            );
         }
         Ok(())
     }
@@ -427,6 +475,22 @@ impl Builder<'_> {
                     None => missing.push((s.lib.clone(), s.info.name.clone(), parent.clone())),
                 }
             }
+        }
+        let spaced: Vec<(String, String)> = self
+            .index
+            .symbols
+            .iter()
+            .filter(|s| s.info.name.chars().any(char::is_whitespace))
+            .map(|s| (s.lib.clone(), s.info.name.clone()))
+            .collect();
+        for (lib, name) in spaced {
+            self.problem(
+                Severity::Warning,
+                "symbol_name_spaces",
+                format!("symbol name \"{name}\" contains spaces; use underscores"),
+                Some((Kind::Symbol, &lib, Some(&name))),
+                Some("normalize_symbol_names"),
+            );
         }
         for (lib, name, parent) in missing {
             self.problem(
